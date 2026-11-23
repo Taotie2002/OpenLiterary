@@ -141,8 +141,9 @@ class TestInstanceLockGuard:
     def test_mutating_command_wiring(self):
         from src.main import _MUTATING_COMMANDS
         assert {"pipeline", "init", "split", "style-profile",
-                "consolidate", "finalize", "notes-normalize"} <= _MUTATING_COMMANDS
-        for readonly in ("gate", "lint", "debug", "golden", "golden-gate",
+                "consolidate", "finalize", "notes-normalize",
+                "golden", "golden-gate"} <= _MUTATING_COMMANDS
+        for readonly in ("gate", "lint", "debug",
                          "memory", "drift-audit", "consistency"):
             assert readonly not in _MUTATING_COMMANDS
 

@@ -552,7 +552,7 @@ def audit_locked_target_authorities(
     if not context.get("available"):
         result["errors"].append(str(context.get("reason") or "pending_context_unavailable"))
         _atomic_json(jpath, result)
-        _atomic_text(mpath, _render_markdown(result))
+        _atomic_text(mpath, _lock_audit_render_markdown(result))
         return result
     snapshot = classify_pending_snapshot(context)
     locked_entries = [
@@ -649,11 +649,11 @@ def audit_locked_target_authorities(
         "ok": not result["errors"],
     })
     _atomic_json(jpath, result)
-    _atomic_text(mpath, _render_markdown(result))
+    _atomic_text(mpath, _lock_audit_render_markdown(result))
     return result
 
 
-def _render_markdown(result: Dict[str, Any]) -> str:
+def _lock_audit_render_markdown(result: Dict[str, Any]) -> str:
     lines = ["# 锁定目标权威审计（只读）", "",
              "- 模式: **read_only**",
              "- 生成时间: %s" % result.get("generated_at"),

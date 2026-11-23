@@ -195,6 +195,7 @@ _INSTANCE_LOCK_FD: Optional[int] = None
 _INSTANCE_GUARD_FD: Optional[int] = None
 
 _MUTATING_COMMANDS = {"pipeline", "init", "split", "style-profile", "story-graph",
+                      "golden", "golden-gate",
                       "consolidate", "finalize", "notes-normalize", "requeue",
                       "rescue", "qa-report", "recalibrate-critic", "proofread",
                       "book-repair", "book-link-audit", "name-authority-align",
@@ -363,8 +364,8 @@ def main():
     import argparse
     parser = argparse.ArgumentParser(description="SagaTrans — AI 文学语义编译系统")
     parser.add_argument("command", nargs="?", default="pipeline",
-                        choices=["pipeline", "init", "golden", "golden-gate", "memory", "debug", "split", "consistency", "consolidate", "finalize", "lint", "gate", "style-profile", "story-graph", "story-graph-query", "setup-payoff-audit", "drift-audit", "notes-normalize", "proofread", "book-repair", "book-link-audit", "pending-reconcile", "name-only-fastpath", "completed-name-repair", "confirmed-term-drift-repair", "name-authority-audit", "name-authority-align", "decision-authority-align", "decision-target-authority-repair", "locked-target-authority-repair", "term-form-audit", "locked-target-authority-audit", "term-form-contract", "query-gold-set", "requeue", "rescue", "qa-report", "recalibrate-critic"],
-                        help="执行命令: pipeline (默认), init, golden, golden-gate, memory, debug, split, consistency, consolidate, finalize, lint, gate, style-profile, story-graph, story-graph-query, setup-payoff-audit, drift-audit, notes-normalize, proofread, book-repair, book-link-audit, pending-reconcile, name-only-fastpath, completed-name-repair, confirmed-term-drift-repair, name-authority-audit, name-authority-align, decision-authority-align, decision-target-authority-repair, locked-target-authority-repair, term-form-audit, locked-target-authority-audit, term-form-contract, query-gold-set, requeue, rescue, qa-report, recalibrate-critic")
+                        choices=["pipeline", "init", "golden", "golden-gate", "memory", "debug", "split", "consistency", "consolidate", "finalize", "lint", "gate", "style-profile", "story-graph", "story-graph-query", "setup-payoff-audit", "drift-audit", "notes-normalize", "proofread", "book-repair", "book-link-audit", "pending-reconcile", "name-only-fastpath", "completed-name-repair", "confirmed-term-drift-repair", "name-authority-audit", "name-authority-align", "decision-authority-align", "decision-target-authority-repair", "locked-target-authority-repair", "term-form-audit", "locked-target-authority-audit", "term-form-contract", "query-gold-set", "requeue", "rescue", "qa-report", "recalibrate-critic", "usage-report", "usage-reconcile"],
+                        help="执行命令: pipeline (默认), init, golden, golden-gate, memory, debug, split, consistency, consolidate, finalize, lint, gate, style-profile, story-graph, story-graph-query, setup-payoff-audit, drift-audit, notes-normalize, proofread, book-repair, book-link-audit, pending-reconcile, name-only-fastpath, completed-name-repair, confirmed-term-drift-repair, name-authority-audit, name-authority-align, decision-authority-align, decision-target-authority-repair, locked-target-authority-repair, term-form-audit, locked-target-authority-audit, term-form-contract, query-gold-set, requeue, rescue, qa-report, recalibrate-critic, usage-report, usage-reconcile")
     parser.add_argument("--chapter", default="ch01", help="章节 ID (默认: ch01)")
     parser.add_argument("--chapters", default=None,
                         help="style-profile 命令：抽样章节，逗号分隔（默认均匀抽 5 章）")
@@ -479,6 +480,30 @@ def main():
                         help="recalibrate-critic 命令：非校准/瞬时失败重试次数（默认 1）")
     parser.add_argument("--state-only", action="store_true",
                         help="name-only-fastpath：允许无文本变化但 pending 已满足的 DIRTY 块，仅以真实重审闭环状态")
+    parser.add_argument("--usage-chapter", default="",
+                        help="usage-report/usage-reconcile：只统计指定章节（默认全部）")
+    parser.add_argument("--usage-chunk", default="",
+                        help="usage-report/usage-reconcile：只统计指定 chunk")
+    parser.add_argument("--usage-run-id", default="",
+                        help="usage-report/usage-reconcile：只统计指定 run_id")
+    parser.add_argument("--usage-stage", default="",
+                        help="usage-report：只统计指定阶段")
+    parser.add_argument("--usage-model", default="",
+                        help="usage-report：只统计指定模型名")
+    parser.add_argument("--usage-group-by", default="stage",
+                        choices=["stage", "model", "provider", "backend", "chapter_id",
+                                 "chunk_id", "run_id", "task_type", "role", "status"],
+                        help="usage-report：聚合维度（默认 stage）")
+    parser.add_argument("--usage-since", default="",
+                        help="usage-report：起始时间（ISO-8601 或 YYYY-MM-DD）")
+    parser.add_argument("--usage-until", default="",
+                        help="usage-report：结束时间（ISO-8601 或 YYYY-MM-DD）")
+    parser.add_argument("--usage-ledger", default="",
+                        help="usage-report/usage-reconcile：账本路径（默认 output/ledger/llm_calls.jsonl）")
+    parser.add_argument("--usage-json-out", default="",
+                        help="usage-report/usage-reconcile：把结构化报告另存为 JSON")
+    parser.add_argument("--require-critic", action="store_true",
+                        help="usage-reconcile：要求每个可读 critic 报告都有账本证据；覆盖率不足判红")
 
     args = parser.parse_args()
 
@@ -487,6 +512,13 @@ def main():
     if args.chapter and not re.fullmatch(r'[a-zA-Z0-9_-]{1,32}', args.chapter):
         print(f"❌ 非法 chapter_id: '{args.chapter}' (仅允许字母/数字/下划线/连字符，1-32 字符)", file=sys.stderr)
         sys.exit(1)
+    for _usage_flag, _usage_value in (
+            ("--usage-chapter", args.usage_chapter),
+            ("--usage-chunk", args.usage_chunk),
+            ("--usage-run-id", args.usage_run_id)):
+        if _usage_value and not re.fullmatch(r'[a-zA-Z0-9_-]{1,128}', _usage_value):
+            print(f"❌ 非法 {_usage_flag}: {_usage_value!r}", file=sys.stderr)
+            sys.exit(1)
 
     # Round 158 Phase 0: every CLI run gets a persisted, timestamped task log.
     # Write commands fail closed if the log cannot be created; read-only
@@ -1627,6 +1659,67 @@ def main():
                 for _rc_err in _rc_res["errors"][:12]:
                     print(f"   ❌ {_rc_err}", file=sys.stderr)
             sys.exit(0 if _rc_res.get("ok") else 1)
+        elif args.command == "usage-report":
+            from src.usage_ledger import (
+                build_usage_report,
+                format_usage_report,
+                write_usage_report,
+            )
+            _usage_root = Path(__file__).resolve().parent.parent
+            _usage_ledger_path = (
+                Path(args.usage_ledger).expanduser() if args.usage_ledger else None
+            )
+            _usage_report = build_usage_report(
+                root=_usage_root,
+                ledger_path=_usage_ledger_path,
+                since=args.usage_since,
+                until=args.usage_until,
+                run_id=args.usage_run_id,
+                chapter_id=args.usage_chapter,
+                chunk_id=args.usage_chunk,
+                model=args.usage_model,
+                stage=args.usage_stage,
+                group_by=args.usage_group_by,
+            )
+            print(format_usage_report(_usage_report), end="")
+            if args.usage_json_out:
+                _usage_json = Path(args.usage_json_out).expanduser()
+                write_usage_report(_usage_json, _usage_report)
+                print(f"   json_out: {_usage_json}")
+            sys.exit(0)
+        elif args.command == "usage-reconcile":
+            from src.usage_ledger import (
+                reconcile_usage_ledger,
+                write_usage_reconciliation,
+            )
+            _usage_root = Path(__file__).resolve().parent.parent
+            _usage_ledger_path = (
+                Path(args.usage_ledger).expanduser() if args.usage_ledger else None
+            )
+            _usage_rec = reconcile_usage_ledger(
+                root=_usage_root,
+                ledger_path=_usage_ledger_path,
+                require_critic=bool(args.require_critic),
+                chapter_id=args.usage_chapter,
+                chunk_id=args.usage_chunk,
+                run_id=args.usage_run_id,
+            )
+            print(
+                f"🧾 usage-reconcile: ok={_usage_rec.get('ok')} "
+                f"provider_calls={_usage_rec.get('provider_usage_calls', 0)} "
+                f"critic_covered={_usage_rec.get('critic_covered', 0)}/"
+                f"{_usage_rec.get('critic_reports', 0)} "
+                f"warnings={_usage_rec.get('warning_count', 0)}"
+            )
+            for _usage_failure in (_usage_rec.get("failures") or [])[:12]:
+                print(f"   ❌ {_usage_failure}", file=sys.stderr)
+            for _usage_warning in (_usage_rec.get("warnings") or [])[:8]:
+                print(f"   ⚠️ {_usage_warning}", file=sys.stderr)
+            if args.usage_json_out:
+                _usage_json = Path(args.usage_json_out).expanduser()
+                write_usage_reconciliation(_usage_json, _usage_rec)
+                print(f"   json_out: {_usage_json}")
+            sys.exit(0 if _usage_rec.get("ok") else 1)
         elif args.command == "gate":
             from src.pipeline import run_final_gate
             _gate_res = run_final_gate()

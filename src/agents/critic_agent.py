@@ -232,10 +232,16 @@ Schema 要求：
         # ───── T2 typesafe-ai 路径 ─────
         from src.judges.typesafe_backend import FallbackBackend, JevBackend, OpenAICompatBackend, MockBackend
         from src.judges.judge import build_state
-        from src.judges.primitives import build_question_set, apply_entity_presence_override
+        from src.judges.primitives import (
+            apply_entity_presence_override,
+            build_per_entity_questions,
+            build_question_set,
+            triage_entity_presence,
+        )
         from src.judges.verdict import synthesize_verdict
         from src.judges import get_backend
 
+        entity_mode = _config.typesafe_entity_question_mode
         try:
             backend = get_backend()
             state = build_state(
@@ -250,7 +256,6 @@ Schema 要求：
 
             # Round 61: per-entity atomic Noul 拆分 — Jev 在小 context 上单独判断每个实体
             # Round 105 P2-3: entity_registry_full 始终构造，供 synthesize_verdict 映射违规实体
-            from src.judges.primitives import build_per_entity_questions
             entity_registry_full: Dict[str, Dict[str, Any]] = {}
             for source_name, canonical in (entity_registry or {}).items():
                 variants = (entity_variants or {}).get(source_name, []) or []
@@ -262,8 +267,24 @@ Schema 要求：
                     "canonical": _canon_critic,
                     "variants": variants,
                 }
-            if entity_variants:
+            local_present_answers: Dict[str, Any] = {}
+            absent_registry: Dict[str, Dict[str, Any]] = {}
+            entity_stats = {"total": 0, "present": 0, "absent": 0}
+            entity_questions_asked = 0
+            if entity_mode == "hybrid":
+                local_present_answers, absent_registry, entity_stats = triage_entity_presence(
+                    entity_registry_full, lit_trans
+                )
+                per_entity_q = build_per_entity_questions(
+                    entity_registry_full,
+                    only_source_names=set(absent_registry),
+                )
+                entity_questions_asked = len(per_entity_q)
+                if per_entity_q:
+                    questions.update(per_entity_q)
+            elif entity_variants:
                 per_entity_q = build_per_entity_questions(entity_registry_full)
+                entity_questions_asked = len(per_entity_q)
                 if per_entity_q:
                     questions.update(per_entity_q)
 
@@ -377,6 +398,12 @@ Schema 要求：
                         raise primary_error
                     raise RuntimeError("所有 backend 都未产出答案")
 
+            # Round 162: hybrid 模式下，本地已确认出现的实体答案直接并入。
+            # 这些实体在旧路径也会被 Round 110 护栏覆盖为 noul=1.0/conf=1.0，
+            # 因此只是省掉确定性的 LLM 提问，不改变最终聚合语义。
+            if entity_mode == "hybrid" and local_present_answers:
+                answers.update(local_present_answers)
+
             # Round 110: per-entity 确定性护栏 — 规范名/变体确已出现时覆盖 LLM 假阳性
             # （ch08 chunk001: Jev 超时回落 openai_compat 后把 "The manager" 判为违规
             #  noul=0.00，而润色稿含「经理」→ entity_consistency 被 max 聚合打到 0
@@ -391,6 +418,14 @@ Schema 要求：
                     for o in presence_overrides[:5]
                 )
                 print(f"🛡️ [Critic Agent] {chunk_id} per-entity 假阳性护栏: {detail}")
+
+            backend_diagnostics.update({
+                "entity_question_mode": entity_mode,
+                "entity_questions_asked": entity_questions_asked,
+                "entity_questions_skipped": entity_stats["present"],
+                "entity_present_local": entity_stats["present"],
+                "entity_absent_local": entity_stats["absent"],
+            })
 
             # Round 8: 阈值从 config.typesafe_thresholds 读取（默认用 verdict.DEFAULT_THRESHOLDS）
             # 让运维可调 Jev reject 门槛，避免 literal_residue/semantic_loss 在边界值（0.5±）误触发 retry

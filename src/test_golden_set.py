@@ -137,9 +137,9 @@ def run_golden_test(
     覆盖直译阶段的模型与 effort 档位；report_path 可指定本轮报告输出路径
     （默认 output/golden_test_report.json）。source_text/source_id 允许把同一
     段代表章节喂入两个对照臂；judgment_context_provider 只在本次运行临时注入
-    Round 131 判断层切片，不改变 profile 或 config。``db_path`` lets a
-    diagnostic caller point the evaluator at an isolated snapshot instead of
-    the production decision DB.
+    Round 131 判断层切片，不改变 profile 或 config。默认运行时把生产
+    ``db/decision_db.sqlite`` 备份到临时库，所有 golden 写入只落在临时库；
+    ``db_path`` 仅供已自行准备隔离库的诊断调用方显式覆盖。
     """
     ab = dict(ab_override or {})
     print("=" * 60)
@@ -167,8 +167,20 @@ def run_golden_test(
     print(f"✂️ 切分为 {len(chunks)} 个块")
 
     literal_role = ab.get("role") or _config.get_task_role("literal_translation")
+    db_is_explicit = db_path is not None
+    temp_db_dir = None
+    if db_path is None:
+        # Golden/reference extraction writes Decisions and entity aliases.
+        # A diagnostic run must never contaminate the production registry.
+        # Snapshot the current DB first so the test still sees book context,
+        # then let every write land in a private temporary copy.
+        temp_db_dir = tempfile.TemporaryDirectory(prefix="sagatrans_golden_db_")
+        db_path = _snapshot_sqlite_database(
+            root_dir / "db" / "decision_db.sqlite",
+            Path(temp_db_dir.name) / "decision_db.sqlite",
+        )
     evaluator = GoldenSetEvaluator(
-        db_path=str(db_path) if db_path else str(root_dir / "db" / "decision_db.sqlite"),
+        db_path=str(db_path),
         literal_role=literal_role,
     )
     if ab:
@@ -292,12 +304,24 @@ def run_golden_test(
                 "pass_rate": pass_count / max(total_chunks, 1),
                 "avg_style_collapse_rate": avg_collapse,
                 "avg_style_preservation": avg_preservation,
+                "decision_db_mode": "explicit" if db_is_explicit else "temporary_snapshot",
                 "ab_stats": summarize_golden_results(all_results),
             },
             "details": all_results
         }, f, ensure_ascii=False, indent=2)
 
     print(f"\n📄 详细报告已保存: {output_file}")
+    # DecisionEngine owns a thread-local SQLite connection and has no close
+    # API.  Close the active handle best-effort before deleting the lease.
+    try:
+        _local = getattr(getattr(evaluator, "db", None), "_local", None)
+        _conn = getattr(_local, "conn", None)
+        if _conn is not None:
+            _conn.close()
+    except Exception:
+        pass
+    if temp_db_dir is not None:
+        temp_db_dir.cleanup()
     return all_results
 
 

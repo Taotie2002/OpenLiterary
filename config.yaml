@@ -530,6 +530,9 @@ typesafe:
   api_key: ${MOARK_API_KEY}
   model_name: d3-flash                 # d3-turbo 仅作历史对照，当前无自动 A/B 实现
   max_questions_per_batch: 64
+  # Round 162: 实体问题路由。hybrid = 已在润色稿确定出现的实体本地判过，
+  # 仅把未命中的少数实体交给 System One；llm = 保留旧的 6+N 全量提问供 A/B。
+  entity_question_mode: hybrid
   allow_mock: false                    # 生产禁止未校准启发式冒充裁决
   allow_openai_fallback: false         # OpenAICompat 无校准概率，默认不走
   timeout: 60.0                        # 单批超时；64 问需留足延迟余量

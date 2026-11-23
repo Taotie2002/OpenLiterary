@@ -293,6 +293,30 @@ check_deps() {
         }
     fi
 
+    # SOCKS 代理依赖：requests 自身不带 SOCKS 实现，缺少 PySocks 时请求会在
+    # 发出前报 "Missing dependencies for SOCKS support."（并非上游故障）。
+    # 只检查 shell 环境；项目 .env 仅由 Config 读入，不会导出为进程代理变量。
+    proxy_url=""
+    for proxy_var in ALL_PROXY all_proxy HTTPS_PROXY https_proxy HTTP_PROXY http_proxy; do
+        proxy_val="${!proxy_var:-}"
+        case "$proxy_val" in
+            socks://*|socks5://*|socks5h://*|SOCKS://*|SOCKS5://*|SOCKS5H://*)
+                proxy_url="$proxy_val"
+                break
+                ;;
+        esac
+    done
+    if [[ -n "$proxy_url" ]] && ! "$PYTHON" -c "import socks" 2>/dev/null; then
+        log_warn "检测到 SOCKS 代理，但当前解释器缺少 PySocks；尝试安装..."
+        "$PYTHON" -m pip install -q 'PySocks>=1.7.1' || true
+        if ! "$PYTHON" -c "import socks" 2>/dev/null; then
+            log_err "SOCKS 代理依赖缺失：$PYTHON"
+            log_err "请执行：$PYTHON -m pip install 'PySocks>=1.7.1'"
+            log_err "或设置 SAGATRANS_PYTHON 指向已安装 PySocks 的解释器；若无需代理，请 unset ALL_PROXY HTTPS_PROXY HTTP_PROXY"
+            exit 1
+        fi
+    fi
+
     # System One / MoArk d3 判断后端：非 dry-run、非 merge-only 必装。
     if [[ "$DRY_RUN" != "true" && "$MERGE_ONLY" != "true" ]]; then
         if ! "$PYTHON" -c "import typesafe_sdk, httpx2" 2>/dev/null; then

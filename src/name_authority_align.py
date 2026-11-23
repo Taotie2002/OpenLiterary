@@ -29,7 +29,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from src.name_authority_audit import (
     FORM_ALIGN_SIMILARITY,
-    _similarity,
+    _name_authority_similarity,
     _decision_for_alias,
     _decision_rows,
     audit_name_authorities,
@@ -149,7 +149,7 @@ def _align_duplicate_form_action(
         return None, "non_plain_duplicate_targets"
     for index, left in enumerate(targets):
         for right in targets[index + 1:]:
-            if _similarity(left, right) < FORM_ALIGN_SIMILARITY:
+            if _name_authority_similarity(left, right) < FORM_ALIGN_SIMILARITY:
                 return None, "non_form_equivalent_targets"
     ranked = sorted(
         targets,

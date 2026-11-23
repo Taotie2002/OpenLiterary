@@ -49,11 +49,11 @@ from src.term_form_audit import _near_target_forms, _similarity
 
 TERM_CONTRACT_SCHEMA_VERSION = 1
 DEFAULT_CONTRACT_PATH = "input/term_form_contracts.json"
-DEFAULT_AUDIT_PATH = "output/term_form_contracts.json"
+DEFAULT_TERM_FORM_AUDIT_PATH = "output/term_form_contracts.json"
 DEFAULT_AUDIT_MD_PATH = "output/term_form_contracts.md"
 
 _CJK_FORM_RE = re.compile(r"^[\u4e00-\u9fff·・－\-]+$")
-_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
+_TERM_FORM_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
 _ROLE_SUFFIXES = ("家族", "医生", "琴")
 _FUNCTION_PREFIXES = (
     "的", "了", "着", "地", "得", "在", "和", "与", "把", "被", "是",
@@ -78,7 +78,7 @@ _GLOSS_BOUNDARIES = (
     "我", "你", "您", "他", "她", "它",
 )
 
-_SOURCE_GLOSS_RE = re.compile(
+_TERM_FORM_SOURCE_GLOSS_RE = re.compile(
     r"(?P<cjk>[\u4e00-\u9fff·・－\-]{2,40})\s*[（(]\s*"
     r"(?P<source>[A-Za-z][A-Za-z0-9'’\- .]{1,100}?)"
     r"\s*(?:\[\^[^\]]+\]\s*)*[）)]"
@@ -128,7 +128,7 @@ def _atomic_text(path: Path, text: str) -> None:
     tmp.replace(path)
 
 
-def _read_json(path: Path) -> dict:
+def _term_contract_read_json(path: Path) -> dict:
     try:
         value = json.loads(Path(path).read_text(encoding="utf-8"))
         return value if isinstance(value, dict) else {}
@@ -318,7 +318,7 @@ def _source_gloss_forms(
         if not _source_phrase_spans(row.get("source") or "", source_key):
             continue
         final = body_before_footnotes(row.get("final") or "")
-        for match in _SOURCE_GLOSS_RE.finditer(final):
+        for match in _TERM_FORM_SOURCE_GLOSS_RE.finditer(final):
             if _phrase_key(match.group("source")) != wanted:
                 continue
             form = _gloss_surface_form(match.group("cjk"), target)
@@ -365,7 +365,7 @@ def _embedded_source_gloss_forms(
         if not _source_phrase_spans(source_text, source_key):
             continue
         final = body_before_footnotes(str(row.get("final") or ""))
-        for match in _SOURCE_GLOSS_RE.finditer(final):
+        for match in _TERM_FORM_SOURCE_GLOSS_RE.finditer(final):
             phrase = str(match.group("source") or "").strip()
             phrase_tokens = _source_tokens(phrase)
             if (len(phrase_tokens) < 2 or phrase_tokens[-1] != key
@@ -414,7 +414,7 @@ def _gloss_extension_forms(
             continue
         # Candidate generation is bounded by the CJK characters actually in
         # the pending text; never synthesize an unseen string.
-        chars = set("".join(_CJK_RUN_RE.findall(joined)))
+        chars = set("".join(_TERM_FORM_CJK_RUN_RE.findall(joined)))
         for pos in range(1, len(base)):
             for inserted in sorted(chars):
                 candidate = base[:pos] + inserted + base[pos:]
@@ -500,7 +500,7 @@ def _registry_word_order_forms(
     return out
 
 
-def _completed_corpus(context: Dict[str, Any]) -> Dict[str, Dict[str, str]]:
+def _term_contract_completed_corpus(context: Dict[str, Any]) -> Dict[str, Dict[str, str]]:
     out: Dict[str, Dict[str, str]] = {}
     out_dir = context.get("output_dir") or Path(".")
     for chunk_id, task in (context.get("tasks") or {}).items():
@@ -508,7 +508,7 @@ def _completed_corpus(context: Dict[str, Any]) -> Dict[str, Dict[str, str]]:
             continue
         chapter = str(task.get("chapter_id") or str(chunk_id)[:4])
         path = Path(out_dir) / chapter / f"{chunk_id}_final.json"
-        payload = _read_json(path)
+        payload = _term_contract_read_json(path)
         out[str(chunk_id)] = {
             "source": str(task.get("text_content") or ""),
             "final": body_before_footnotes(payload.get("text")),
@@ -675,7 +675,7 @@ def _corpus_consensus_forms(
             form = str(near.get("form") or "")
             if not form:
                 continue
-            for run in _CJK_RUN_RE.findall(text):
+            for run in _TERM_FORM_CJK_RUN_RE.findall(text):
                 if form not in run:
                     continue
                 run_len = len(run)
@@ -938,16 +938,16 @@ def build_term_form_contracts(
     if not context.get("available"):
         result["errors"].append(str(context.get("reason") or "pending_context_unavailable"))
         _atomic_json(jpath, result)
-        _atomic_text(mpath, _render_markdown(result))
+        _atomic_text(mpath, _term_contract_render_markdown(result))
         return result
-    profile = _read_json(ppath)
+    profile = _term_contract_read_json(ppath)
     if not profile:
         result["errors"].append("profile_missing_or_invalid")
         _atomic_json(jpath, result)
-        _atomic_text(mpath, _render_markdown(result))
+        _atomic_text(mpath, _term_contract_render_markdown(result))
         return result
     profile_forms = _profile_forms(profile)
-    corpus = _completed_corpus(context)
+    corpus = _term_contract_completed_corpus(context)
     decisions = context.get("decisions") or {}
 
     # Unresolved rows need contracts.  For a locked Decision, a contract is
@@ -974,7 +974,7 @@ def build_term_form_contracts(
             continue
         core = _target_core(target)
         pending_texts = [
-            body_before_footnotes(_read_json(
+            body_before_footnotes(_term_contract_read_json(
                 Path(out_dir) / str(row.get("chapter") or str(row.get("chunk_id"))[:4])
                 / f"{row.get('chunk_id')}_final.json").get("text"))
             for row in pending_rows]
@@ -1077,7 +1077,7 @@ def build_term_form_contracts(
         for row in pending_rows:
             chunk_id = str(row.get("chunk_id") or "")
             chapter = str(row.get("chapter") or chunk_id[:4])
-            final = _read_json(Path(out_dir) / chapter / f"{chunk_id}_final.json")
+            final = _term_contract_read_json(Path(out_dir) / chapter / f"{chunk_id}_final.json")
             text = body_before_footnotes(final.get("text"))
             match = next((item for item in forms
                           if _contains_name(text, item["form"])), None)
@@ -1121,7 +1121,7 @@ def build_term_form_contracts(
         "ok": not result["errors"],
     })
     _atomic_json(jpath, result)
-    _atomic_text(mpath, _render_markdown(result))
+    _atomic_text(mpath, _term_contract_render_markdown(result))
     return result
 
 
@@ -1143,7 +1143,7 @@ def apply_term_form_contracts(
         return result
     existing_contracts: List[dict] = []
     if cpath.exists():
-        existing = _read_json(cpath)
+        existing = _term_contract_read_json(cpath)
         if int(existing.get("schema_version") or 0) == TERM_CONTRACT_SCHEMA_VERSION:
             existing_contracts = [
                 item for item in existing.get("contracts") or []
@@ -1189,11 +1189,11 @@ def apply_term_form_contracts(
     result.update({"applied": True, "artifact_path": str(cpath),
                    "backup_path": backup})
     _atomic_json(Path(result["json_path"]), result)
-    _atomic_text(Path(result["md_path"]), _render_markdown(result))
+    _atomic_text(Path(result["md_path"]), _term_contract_render_markdown(result))
     return result
 
 
-def _render_markdown(result: Dict[str, Any]) -> str:
+def _term_contract_render_markdown(result: Dict[str, Any]) -> str:
     lines = ["# 术语形态合同（证据约束）", "",
              "- 模式: **%s**" % result.get("mode"),
              "- 写入尝试: `%s`" % result.get("write_attempted"),

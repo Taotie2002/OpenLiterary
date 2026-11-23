@@ -267,6 +267,17 @@ class Config:
         return self.get("typesafe_thresholds", {})
 
     @property
+    def typesafe_entity_question_mode(self) -> str:
+        """Round 162: 实体一致性问题的路由策略。
+
+        ``hybrid``（默认）先用本地确定性检查放行已在润色稿出现的实体，
+        仅把未命中的实体交给 System One 判定；``llm`` 保留旧的
+        ``6 + N`` 全量提问行为，供 A/B 与紧急回退。未知值按 hybrid 处理。
+        """
+        value = str(self.get("typesafe.entity_question_mode", "hybrid") or "hybrid").strip().lower()
+        return value if value in ("hybrid", "llm") else "hybrid"
+
+    @property
     def style_guide(self) -> Dict[str, Any]:
         # Round 117: 运行时风格覆盖层（Style Profile 生成后注入）。
         # 覆盖层只影响内存中的本次运行，不写 config.yaml；未设置时退回文件配置。

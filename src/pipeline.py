@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from src.config import config as _config
 from src.task_logging import log_artifact, log_event
+from src.usage_ledger import new_logical_call_id, usage_scope
 
 from src.core.scheduler import TaskScheduler, TaskState
 from src.core.decision_engine import (
@@ -188,6 +189,21 @@ class TranslationPipeline:
         self._narrative_memory_cache: Dict[str, str] = {}
         # Round 100 P2: _compute_avg_score 缓存 (key=id(critic_report))
         self._avg_score_cache: Dict[int, float] = {}
+
+    def _usage_scope_for(self, task: Dict[str, Any], stage: str, task_type: str):
+        """Attach one logical call id to every model request in this stage attempt."""
+        task = task if isinstance(task, dict) else {}
+        return usage_scope(
+            chapter_id=getattr(self, "chapter_id", "") or "",
+            chunk_id=task.get("chunk_id") or "",
+            stage=stage,
+            task_type=task_type,
+            scheduler_retry=task.get("retries", 0),
+            quality_retry=task.get("quality_retries", 0),
+            backtrack_round=task.get("backtrack_rounds", 0),
+            rescue_attempt=task.get("rescue_attempts", 0),
+            logical_call_id=new_logical_call_id(str(stage or "stage").lower()),
+        )
 
     # Round 92: 最佳文学稿追踪 + fallback 选择
     # Round 100 P2: 实例方法 (非 staticmethod), 因为需要访问 self._avg_score_cache
@@ -454,8 +470,10 @@ class TranslationPipeline:
                 literary_translation=text_b, style_guide_stats=style,
                 entity_registry=entity_registry,
             )
-            answers_a = backend.evaluate(state_a, questions, timeout=eff_timeout)
-            answers_b = backend.evaluate(state_b, questions, timeout=eff_timeout)
+            with self._usage_scope_for(
+                    {"chunk_id": chunk_id}, "JUDGING", "pairwise_arbitration"):
+                answers_a = backend.evaluate(state_a, questions, timeout=eff_timeout)
+                answers_b = backend.evaluate(state_b, questions, timeout=eff_timeout)
             result = arbitrate_answers(
                 answers_a, answers_b,
                 min_confidence=float(cfg.get("min_confidence", 0.6)),
@@ -876,11 +894,13 @@ class TranslationPipeline:
         if not text:
             return None
         try:
-            report = self.critic_agent.process_chunk(
-                chunk_id, source_text, raw_text or "", text, self.style_guide,
-                entity_registry=self._build_entity_registry_for_rewriter(source_text),
-                entity_variants=self._build_entity_variants_for_critic(source_text),
-            )
+            with self._usage_scope_for(
+                    {"chunk_id": chunk_id}, "AUDITING", "dual_draft_critic"):
+                report = self.critic_agent.process_chunk(
+                    chunk_id, source_text, raw_text or "", text, self.style_guide,
+                    entity_registry=self._build_entity_registry_for_rewriter(source_text),
+                    entity_variants=self._build_entity_variants_for_critic(source_text),
+                )
             avg = self._compute_avg_score(report)
             return float(avg) if avg else None
         except Exception:
@@ -912,8 +932,10 @@ class TranslationPipeline:
                 literary_translation=text_b, style_guide_stats=style,
                 entity_registry=entity_registry,
             )
-            answers_a = backend.evaluate(state_a, questions, timeout=eff_timeout)
-            answers_b = backend.evaluate(state_b, questions, timeout=eff_timeout)
+            with self._usage_scope_for(
+                    {"chunk_id": chunk_id}, "JUDGING", "dual_draft_pairwise"):
+                answers_a = backend.evaluate(state_a, questions, timeout=eff_timeout)
+                answers_b = backend.evaluate(state_b, questions, timeout=eff_timeout)
             result = arbitrate_answers(
                 answers_a, answers_b,
                 min_confidence=float(cfg.get("min_confidence", 0.6)),
@@ -958,25 +980,27 @@ class TranslationPipeline:
         alt_role = cfg.get("alternate_role") or "primary"
         base_role = cfg.get("base_role") or _config.get_task_role("literary_rewrite")
         try:
-            draft_b_raw = self.rewriter_agent.process_chunk(
-                chunk_id, raw_text, self.style_guide, source_text,
-                prev_lit_text=prev_lit_text,
-                reject_reason=reject_reason,
-                critic_feedback=critic_feedback,
-                entity_feedback=entity_feedback,
-                entity_registry=self._build_entity_registry_for_rewriter(source_text),
-                retry_count=0,
-                all_feedback=all_feedback,
-                specific_edits=specific_edits,
-                narrative_memory=narrative_memory,
-                low_dims=low_dims,
-                skipped_dimensions=skipped_dimensions,
-                verse_note=self._verse_note_for(chunk_id, source_text),
-                judgment_context=getattr(self._judgment_context_for(chunk_id, source_text), "block", ""),
-                review_fix_context=self._review_fix_context_for(chunk_id),
-                model_role=alt_role,
-                model_effort=cfg.get("alternate_effort"),
-            )
+            with self._usage_scope_for(
+                    {"chunk_id": chunk_id}, "REWRITING_LITERARY", "dual_draft_rewrite"):
+                draft_b_raw = self.rewriter_agent.process_chunk(
+                    chunk_id, raw_text, self.style_guide, source_text,
+                    prev_lit_text=prev_lit_text,
+                    reject_reason=reject_reason,
+                    critic_feedback=critic_feedback,
+                    entity_feedback=entity_feedback,
+                    entity_registry=self._build_entity_registry_for_rewriter(source_text),
+                    retry_count=0,
+                    all_feedback=all_feedback,
+                    specific_edits=specific_edits,
+                    narrative_memory=narrative_memory,
+                    low_dims=low_dims,
+                    skipped_dimensions=skipped_dimensions,
+                    verse_note=self._verse_note_for(chunk_id, source_text),
+                    judgment_context=getattr(self._judgment_context_for(chunk_id, source_text), "block", ""),
+                    review_fix_context=self._review_fix_context_for(chunk_id),
+                    model_role=alt_role,
+                    model_effort=cfg.get("alternate_effort"),
+                )
         except TypeError:
             return draft_a
         except Exception as e:
@@ -4030,7 +4054,9 @@ class TranslationPipeline:
             try:
                 chunk_id = task['chunk_id']
                 source_text = task['text_content']
-                self.ref_agent.process_chunk(chunk_id, source_text, affected_chunks=[chunk_id])
+                with self._usage_scope_for(task, "EXTRACTING_TERMS", "reference_extraction"):
+                    self.ref_agent.process_chunk(
+                        chunk_id, source_text, affected_chunks=[chunk_id])
                 self._llm_call_counter["reference_extraction"] += 1  # Round 13
                 success_ids.append(chunk_id)
             except Exception as e:
@@ -4052,7 +4078,8 @@ class TranslationPipeline:
                 chunk_id = task['chunk_id']
                 source_text = task['text_content']
                 self._seed_pun_decisions(source_text)  # L2: pun_watchlist 命中即强制落 decision_db
-                raw_text = self._run_raw_translator(source_text, chunk_id)
+                with self._usage_scope_for(task, "TRANSLATING_RAW", "literal_translation"):
+                    raw_text = self._run_raw_translator(source_text, chunk_id)
                 self._llm_call_counter["literal_translation"] += 1  # Round 13
                 # Round 96 P2: 检查 raw_text 是否真的是中文 (LLM 偶发返回英文源文)
                 raw_cjk = compute_cjk_ratio(raw_text) if raw_text else 0.0
@@ -4267,25 +4294,26 @@ class TranslationPipeline:
                         self._save_intermediate(chunk_id, "judgment_injection", _jctx.as_dict())
                     except Exception:
                         pass
-                raw_result = self.rewriter_agent.process_chunk(
-                    chunk_id, raw_text, self.style_guide, source_text,
-                    prev_lit_text=prev_lit_text,
-                    reject_reason=reject_reason,
-                    critic_feedback=critic_feedback,
-                    entity_feedback=entity_feedback,        # 回路修复
-                    entity_registry=entity_registry_for_rewriter,  # 回路修复
-                    retry_count=quality_retries,
-                    all_feedback=all_feedback,
-                    specific_edits=specific_edits,
-                    narrative_memory=narrative_memory,
-                    low_dims=low_dims,
-                    skipped_dimensions=skipped_dimensions,  # Round 64
-                    verse_note=self._verse_note_for(chunk_id, source_text),  # Round 119 L1
-                    judgment_context=_jblock,
-                    review_fix_context=_review_fix_block,
-                    model_role=model_role,  # Round 116: 停滞换模型
-                    model_effort=model_effort,  # Round 129: 换模型加档
-                )
+                with self._usage_scope_for(task, "REWRITING_LITERARY", "literary_rewriting"):
+                    raw_result = self.rewriter_agent.process_chunk(
+                        chunk_id, raw_text, self.style_guide, source_text,
+                        prev_lit_text=prev_lit_text,
+                        reject_reason=reject_reason,
+                        critic_feedback=critic_feedback,
+                        entity_feedback=entity_feedback,        # 回路修复
+                        entity_registry=entity_registry_for_rewriter,  # 回路修复
+                        retry_count=quality_retries,
+                        all_feedback=all_feedback,
+                        specific_edits=specific_edits,
+                        narrative_memory=narrative_memory,
+                        low_dims=low_dims,
+                        skipped_dimensions=skipped_dimensions,  # Round 64
+                        verse_note=self._verse_note_for(chunk_id, source_text),  # Round 119 L1
+                        judgment_context=_jblock,
+                        review_fix_context=_review_fix_block,
+                        model_role=model_role,  # Round 116: 停滞换模型
+                        model_effort=model_effort,  # Round 129: 换模型加档
+                    )
                 # process_chunk 返回 (lit_text, self_review) 元组
                 if isinstance(raw_result, tuple):
                     lit_text, self_review = raw_result
@@ -5406,11 +5434,12 @@ class TranslationPipeline:
                 entity_variants_for_critic = self._build_entity_variants_for_critic(source_text)
                 # Round 65: 每次 rewriter retry 都会触发新一轮 critic_scoring，计入实际调用次数
                 self._llm_call_counter["critic_scoring"] += 1 + quality_retries
-                critic_report = self.critic_agent.process_chunk(
-                    chunk_id, source_text, raw_text, lit_text, self.style_guide,
-                    entity_registry=entity_registry_for_critic,
-                    entity_variants=entity_variants_for_critic,
-                )
+                with self._usage_scope_for(task, "AUDITING", "critic_scoring"):
+                    critic_report = self.critic_agent.process_chunk(
+                        chunk_id, source_text, raw_text, lit_text, self.style_guide,
+                        entity_registry=entity_registry_for_critic,
+                        entity_variants=entity_variants_for_critic,
+                    )
 
                 # Q3 修复：Critic LLM 偶发拼错评分维度名（如 voice_consistence），
                 # 归一化后再入库，避免脏维度名在 Judge 阈值查表时被静默忽略。
@@ -5793,12 +5822,13 @@ class TranslationPipeline:
 
                 # Round 65: 每次 rewriter retry 都会触发新一轮 judge_decision，计入实际调用次数
                 self._llm_call_counter["judge_decision"] += 1 + quality_retries
-                judge_result = self.judge_agent.process_chunk(
-                    chunk_id, source_text, lit_text, critic_report,
-                    affected_chunks=[chunk_id],
-                    rewriter_self_review=self_review,
-                    verse_note=self._verse_note_for(chunk_id, source_text),  # Round 119 L1
-                )
+                with self._usage_scope_for(task, "JUDGING", "judge_decision"):
+                    judge_result = self.judge_agent.process_chunk(
+                        chunk_id, source_text, lit_text, critic_report,
+                        affected_chunks=[chunk_id],
+                        rewriter_self_review=self_review,
+                        verse_note=self._verse_note_for(chunk_id, source_text),  # Round 119 L1
+                    )
 
                 # Round 93: judge REJECT 后检查是否"连续下降" — 若连续 3 次 retry 分数递减,
                 # 跳过 rewriter fallback, 直接用 best_lit 写入 final. 节省 ~2 次重试 LLM 调用
@@ -6534,6 +6564,8 @@ def run_final_gate(
        manifest，其 final 哈希必须与当前文件一致
     ⑫ 全书交付链接：build manifest 的章序、DB chunk、final/merged 哈希、
        运行日志封存证据均可从当前磁盘复算一致
+    ⑬ pending_backtrack 不变量：不存在未解释的 outstanding/blocked/orphan；
+       covered/satisfied 也必须由受控路径消费
     任一为红 → ok=False（translate_book.sh 以非零退出中止 / ⛔）。
     """
     root = Path(project_root) if project_root else Path(__file__).resolve().parent.parent
@@ -6753,12 +6785,22 @@ def run_final_gate(
     _critic_evidence = {"exact": 0, "repaired": 0, "unbound": 0,
                         "stale": 0, "missing_final": 0}
     _stale_evidence = []
+    _missing_final_evidence = []
+    _evidence_errors = []
     _calibrated_n = 0
     _multi_batch_calibrated = 0
+    _critic_evidence_error = None
     try:
-        from src.recalibrate import critic_evidence_state
-    except Exception:
-        critic_evidence_state = None
+        from src.recalibrate import critic_evidence_state as _critic_evidence_state
+    except Exception as _ce_import_exc:
+        # The generated monolith defines the same function later in its module
+        # namespace.  Repository mode should use src.recalibrate; standalone
+        # mode may use that in-module implementation.  If neither exists, the
+        # gate must fail closed rather than silently skipping byte evidence.
+        _critic_evidence_state = globals().get("critic_evidence_state")
+        if _critic_evidence_state is None:
+            _critic_evidence_error = (
+                f"{type(_ce_import_exc).__name__}: {_ce_import_exc}")
     for _ch, _cid in task_ids:
         _report_path = out_root / _ch / f"{_cid}_critic_report.json"
         _chapter_cal.setdefault(_ch, {"total": 0, "calibrated": 0})
@@ -6773,23 +6815,33 @@ def run_final_gate(
             continue
         _bp = str((_report or {}).get("_backend_path") or "unknown")
         _backend_counts[_bp] = _backend_counts.get(_bp, 0) + 1
-        if critic_evidence_state is not None:
-            _evidence = critic_evidence_state(
-                _report,
-                out_root / _ch / f"{_cid}_final.json",
-                project_root=root,
-            )
-            _status = str(_evidence.get("status") or "unbound")
-            _critic_evidence[_status] = _critic_evidence.get(_status, 0) + 1
-            if _status == "stale":
-                _stale_evidence.append({
+        if _critic_evidence_state is not None:
+            try:
+                _evidence = _critic_evidence_state(
+                    _report,
+                    out_root / _ch / f"{_cid}_final.json",
+                    project_root=root,
+                )
+                _status = str((_evidence or {}).get("status") or "unbound")
+            except Exception as _ce_call_exc:
+                _evidence_errors.append({
                     "chapter": _ch,
                     "chunk_id": _cid,
-                    "field": _evidence.get("field"),
-                    "audited_sha256": _evidence.get("audited_sha256"),
-                    "current_sha256": _evidence.get("current_sha256"),
-                    "reason": _evidence.get("reason"),
+                    "error": f"{type(_ce_call_exc).__name__}: {_ce_call_exc}",
                 })
+            else:
+                _critic_evidence[_status] = _critic_evidence.get(_status, 0) + 1
+                if _status == "stale":
+                    _stale_evidence.append({
+                        "chapter": _ch,
+                        "chunk_id": _cid,
+                        "field": (_evidence or {}).get("field"),
+                        "audited_sha256": (_evidence or {}).get("audited_sha256"),
+                        "current_sha256": (_evidence or {}).get("current_sha256"),
+                        "reason": (_evidence or {}).get("reason"),
+                    })
+                elif _status == "missing_final":
+                    _missing_final_evidence.append(f"{_ch}/{_cid}")
         if _bp in _cal_sources:
             _calibrated_n += 1
             _chapter_cal[_ch]["calibrated"] += 1
@@ -6803,6 +6855,8 @@ def run_final_gate(
     stats["backend_paths"] = _backend_counts
     stats["critic_evidence"] = _critic_evidence
     stats["stale_critic_evidence"] = _stale_evidence
+    stats["missing_final_critic_evidence"] = _missing_final_evidence
+    stats["critic_evidence_errors"] = _evidence_errors
     stats["multi_batch_calibrated"] = _multi_batch_calibrated
     stats["calibrated_ratio"] = (
         _calibrated_n / len(task_ids) if task_ids else None)
@@ -6810,7 +6864,14 @@ def run_final_gate(
         ch: (v["calibrated"] / v["total"] if v["total"] else 0.0)
         for ch, v in sorted(_chapter_cal.items())
     }
-    if _min_cal > 0 and task_ids:
+    if task_ids:
+        # These are byte-level evidence invariants, not calibration policy.
+        # They must remain active even when min_calibrated_ratio=0 or the ratio
+        # threshold is explicitly waived.
+        if _critic_evidence_error:
+            failures.append(
+                "⑧ critic 证据核验不可用（无法导入 src.recalibrate.critic_evidence_state，"
+                f"且单体命名空间无等价实现）: {_critic_evidence_error}")
         if _missing_reports:
             failures.append(
                 f"⑧ 校准审计缺少 critic_report {len(_missing_reports)} 个: {_missing_reports[:5]}")
@@ -6822,6 +6883,27 @@ def run_final_gate(
             failures.append(
                 f"⑧ critic 证据与当前 final 不符 {len(_stale_evidence)} 个: "
                 f"{_ids}")
+        if _missing_final_evidence:
+            failures.append(
+                f"⑧ critic 证据无法绑定 final {len(_missing_final_evidence)} 个: "
+                f"{_missing_final_evidence[:8]}")
+        if _evidence_errors:
+            _ids = [
+                f"{x['chapter']}/{x['chunk_id']}={x['error']}"
+                for x in _evidence_errors[:5]
+            ]
+            failures.append(
+                f"⑧ critic 证据核验异常 {len(_evidence_errors)} 个: {_ids}")
+        if _critic_evidence.get("unbound"):
+            warnings.append(
+                f"⑧ {_critic_evidence['unbound']} 个 legacy critic_report 未记录 audited final 哈希；"
+                "backend 来源可审计，但不能作为当前 final 的逐字节证据")
+        if _multi_batch_calibrated:
+            warnings.append(
+                f"⑧ 多批 System One 裁决 {_multi_batch_calibrated} 个：跨批概率尺度尚未做整批/拆批 A/B，"
+                "当前按同一校准来源处理")
+
+    if _min_cal > 0 and task_ids:
         _ratio = float(stats["calibrated_ratio"] or 0.0)
         if _ratio < _min_cal:
             _msg = (f"⑧ 校准裁决占比 {_ratio:.1%} < {_min_cal:.1%} "
@@ -6838,14 +6920,6 @@ def run_final_gate(
             failures.append(
                 "⑧ 章节校准占比不足: " + ", ".join(
                     f"{ch}={ratio:.1%}" for ch, ratio in _bad_chapters[:5]))
-        if _multi_batch_calibrated:
-            warnings.append(
-                f"⑧ 多批 System One 裁决 {_multi_batch_calibrated} 个：跨批概率尺度尚未做整批/拆批 A/B，"
-                "当前按同一校准来源处理")
-        if _critic_evidence.get("unbound"):
-            warnings.append(
-                f"⑧ {_critic_evidence['unbound']} 个 legacy critic_report 未记录 audited final 哈希；"
-                "backend 来源可审计，但不能作为当前 final 的逐字节证据")
 
     # ⑨ fallback 产物是硬失败：状态机 COMPLETED 或章节退出码都不能洗白降级稿。
     _final_status = collect_final_status(root, out_root)
@@ -6950,6 +7024,7 @@ def run_final_gate(
         from src.book_linker import audit_book_links
         _manifest_path = out_root / "build_manifest.json"
         _required = False
+        _book_link_cfg_error = None
         _cfg_path = root / "config.yaml"
         if _cfg_path.exists():
             try:
@@ -6958,10 +7033,16 @@ def run_final_gate(
                     _cfg_path.read_text(encoding="utf-8")) or {}
                 _required = bool(((_gate_cfg.get("gate") or {}).get(
                     "book_link_required")))
-            except Exception:
-                _required = False
+            except Exception as _cfg_exc:
+                _book_link_cfg_error = f"{type(_cfg_exc).__name__}: {_cfg_exc}"
+                failures.append(
+                    "⑫ config.yaml 存在但 book_link_required 解析失败: "
+                    f"{_book_link_cfg_error}")
         if not _manifest_path.exists():
-            stats["book_link"] = {"status": "missing", "required": _required}
+            stats["book_link"] = {
+                "status": "missing", "required": _required,
+                "config_error": _book_link_cfg_error,
+            }
             if _required:
                 failures.append(
                     "⑫ 缺少 output/build_manifest.json（交付链接证据缺失）")
@@ -6978,6 +7059,8 @@ def run_final_gate(
                 "passed": len(_bla.get("passed") or []),
                 "warnings": len(_bla.get("warnings") or []),
                 "failed": len(_bla.get("failed") or []),
+                "required": _required,
+                "config_error": _book_link_cfg_error,
             }
             if _bla.get("failed"):
                 failures.append(

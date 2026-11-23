@@ -60,7 +60,7 @@ def _now_iso() -> str:
     return _dt.datetime.now().astimezone().isoformat(timespec="seconds")
 
 
-def _read_json(path: Path) -> Optional[dict]:
+def _name_authority_read_json(path: Path) -> Optional[dict]:
     try:
         value = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
@@ -91,7 +91,7 @@ def _authority_table_exists(con: sqlite3.Connection, name: str) -> bool:
     ).fetchone())
 
 
-def _json_list(raw: Any) -> List[str]:
+def _name_authority_json_list(raw: Any) -> List[str]:
     try:
         value = json.loads(raw or "[]")
     except (TypeError, json.JSONDecodeError):
@@ -132,7 +132,7 @@ def _alias_owner_key(text: str) -> str:
         "", _decision_source_key(text)).strip()
 
 
-def _similarity(a: str, b: str) -> float:
+def _name_authority_similarity(a: str, b: str) -> float:
     ka, kb = _name_key(a), _name_key(b)
     if not ka or not kb:
         return 0.0
@@ -200,7 +200,7 @@ def _authority_registry_rows(con: sqlite3.Connection) -> Tuple[List[dict], str]:
     for row in con.execute(f"SELECT {', '.join(select)} FROM entity_registry ORDER BY id"):
         item = dict(row)
         for field in ("source_names", "context_names", "quarantined_names", "variant_names"):
-            item[field] = _json_list(item.get(field))
+            item[field] = _name_authority_json_list(item.get(field))
         rows.append(item)
     return rows, ""
 
@@ -430,7 +430,7 @@ def _term_phrase_variant_evidence(variant: str, canonical: str,
         if not translation:
             continue
         if (_name_key(translation) != variant_key
-                and _similarity(variant, translation) < FORM_ALIGN_SIMILARITY):
+                and _name_authority_similarity(variant, translation) < FORM_ALIGN_SIMILARITY):
             continue
         evidence = _term_phrase_alias_evidence(
             str(decision.get("source_key") or ""), canonical, translation,
@@ -442,7 +442,7 @@ def _term_phrase_variant_evidence(variant: str, canonical: str,
             "term_decision_id": int(decision.get("id") or 0),
             "term_source_key": str(decision.get("source_key") or ""),
             "variant_translation": translation,
-            "variant_similarity": round(_similarity(variant, translation), 4),
+            "variant_similarity": round(_name_authority_similarity(variant, translation), 4),
         })
         return out
     return None
@@ -452,10 +452,10 @@ def _classify_alias_relation(alias: str, canonical: str, translation: str,
                             owners: Dict[str, set],
                             term_evidence: Optional[dict] = None) -> Tuple[str, float]:
     if term_evidence:
-        return "term_phrase_alias_quarantine", _similarity(canonical, translation)
+        return "term_phrase_alias_quarantine", _name_authority_similarity(canonical, translation)
     if _name_compatible(canonical, translation):
-        return "compatible", _similarity(canonical, translation)
-    similarity = _similarity(canonical, translation)
+        return "compatible", _name_authority_similarity(canonical, translation)
+    similarity = _name_authority_similarity(canonical, translation)
     key = _alias_owner_key(alias)
     if similarity >= FORM_ALIGN_SIMILARITY:
         return "form_align_candidate", similarity

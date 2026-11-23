@@ -3,8 +3,9 @@
 ╔══════════════════════════════════════════════════════════════════╗
 ║        SagaTrans — AI 文学语义编译系统 (单体聚合版)           ║
 ║                                                                ║
-║  此文件由 src/ 下所有模块拼接生成，未改动任何业务逻辑。            ║
-║  用途：方便整体上传至会话式 AI（ChatGPT、Gemini 等）进行全量审计  ║
+║  此文件由 src/ 下所有模块拼接生成；构建器拒绝同名不同实现。        ║
+║  用途：供会话式 AI 或外部审计者读取的全量快照；独立运行仍需 src/、 ║
+║  config.yaml 与依赖（不接受静默 builtin-mock 降级）。                ║
 ║                                                                ║
 ║  生成方式：python scripts/build_integrated.py                  ║
 ║  事实源：  src/ 下散装模块（不含本生成文件）                      ║
@@ -46,6 +47,7 @@ import logging  # P4-1: 引入 logging 框架
 from bisect import bisect_right
 from datetime import datetime
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 import sqlite3
 import psutil
@@ -107,13 +109,14 @@ def print_banner():
            /____/
 
   SagaTrans — AI 文学语义编译系统  (单体聚合版)
-  散装 src/ 聚合 | 用于全量代码审计 / 单文件部署
+  散装 src/ 聚合 | 全量代码审计快照（独立运行需 src/ 与 config.yaml）
 """, file=sys.stderr)
 
 
 # P4-9: 配置加载适配层（向后兼容旧版 _config 全局）
 _config = None
 _config_source = "builtin"
+_config_load_error = None
 try:
     import os as _os_cfg
     _ext_mod = _os_cfg.environ.get("SAGATRANS__CONFIG_MODULE", "").strip()
@@ -125,6 +128,8 @@ try:
             _config = _ext.get_config()
         elif hasattr(_ext, "config"):
             _config = _ext.config
+        else:
+            raise RuntimeError(f"模块 {_ext_mod} 未提供 get_config() 或 config")
         _config_source = f"env:{_ext_mod}"
     else:
         # 2. 探测 src 包上下文（python -m src.translator_agent）
@@ -133,31 +138,43 @@ try:
             _config = _get_config_external()
             _config_source = "src.config"
         except ImportError:
-            # 3. 单文件部署模式：无 src 包时降级到内建默认
+            # 3. 无 src 包时不得静默进入内建 mock；下方显式契约再决定。
             raise
-except ImportError:
-    pass  # 走下方 _BuiltinConfig 兜底
 except Exception as _cfg_err:
-    print(f"[WARN] 加载外部配置失败 ({_cfg_err})，降级到内建默认配置", file=sys.stderr)
+    _config_load_error = f"{type(_cfg_err).__name__}: {_cfg_err}"
 
 if _config is None:
-    # 单文件部署模式：外部配置不可用，使用内建默认配置
+    _strict_config = os.environ.get("SAGATRANS__STRICT") == "1"
+    _allow_builtin = os.environ.get("SAGATRANS_ALLOW_BUILTIN") == "1"
+    if _config_load_error:
+        print(f"[ERROR] 外部配置加载失败（source={_config_source}）: "
+              f"{_config_load_error}", file=sys.stderr)
+    if _strict_config or not _allow_builtin:
+        print("[ERROR] 未加载到真实配置；拒绝用 builtin-mock 跑生产。"
+              "仓库模式请从项目根运行并确保 src.config 可导入；"
+              "仅审计/演示快照可显式设 SAGATRANS_ALLOW_BUILTIN=1。",
+              file=sys.stderr)
+        sys.exit(2)
+    print("[WARN] 已按 SAGATRANS_ALLOW_BUILTIN=1 使用内建 mock 配置；"
+          "该模式不得作为翻译或交付依据。", file=sys.stderr)
+
     class _BuiltinConfig:
-        """单体聚合版内建默认配置（仅在 src.config 不可用时启用）"""
+        """显式允许的审计快照配置；不是生产配置来源。"""
         llm_backend = "mock"
         task_routing = {
-            # Round 25: reference_extraction 默认改为 literal_translator (deepseek-flash) — 与字面直译同模型
             "reference_extraction": {"model": "literal_translator", "params_override": {}},
             "literal_translation": {"model": "literal_translator", "params_override": {}},
             "literary_rewrite": {"model": "primary", "params_override": {}},
             "critic_scoring": {"model": "primary", "params_override": {"temperature": 0.1}},
             "judge_decision": {"model": "primary", "params_override": {}},
         }
-        # Round 126: 模型定义集中于此（唯一事实源）；本地 mlx 支持已移除。
+        # 与 config.yaml / README 的角色表保持一致；仅用于静态审计。
         models = {
-            "literal_translator": {"model_name": "deepseek-v4-flash", "thinking": False},
-            "primary": {"model_name": "MiniMax-M3.1-Flash", "thinking": True},
-            "secondary": {"model_name": "Qwen3.8-Flash-Next-SS", "thinking": False},
+            "literal_translator": {"model_name": "Qwen3.8-Flash-Next-SS",
+                                   "fallback_role": "secondary"},
+            "primary": {"model_name": "MiniMax-M3.1-Flash",
+                        "fallback_role": "secondary"},
+            "secondary": {"model_name": "Deepseek-V4.1-Flash-1017-SS"},
         }
         openai_api = {"api_base": "http://127.0.0.1:1234/v1", "api_key": "lm-studio",
                       "max_retries": 3, "retry_delay": 2.0, "request_timeout": 300}
@@ -190,7 +207,10 @@ if _config is None:
             """Minimal dotted-key access used by pipeline/judgment code."""
             cur = self
             for part in str(key or "").split("."):
-                cur = getattr(cur, part, None)
+                if isinstance(cur, dict):
+                    cur = cur.get(part)
+                else:
+                    cur = getattr(cur, part, None)
                 if cur is None:
                     return default
             return cur
@@ -287,9 +307,6 @@ if _config is None:
             return cfg
 
     _config = _BuiltinConfig()
-    if os.environ.get("SAGATRANS__STRICT") == "1":
-        print("[ERROR] SAGATRANS__STRICT=1 模式下拒绝降级，退出。", file=sys.stderr)
-        sys.exit(2)
 
 
 # ────────────────────────────────────────────────────────────────────
@@ -410,7 +427,16 @@ def robust_json_loads(raw_response: str, expected_type: type = dict):
     return empty
 
 
+
 _client_instances: dict = {}
+
+
+_LOCAL_REQUEST_CONFIG_ERRORS = (
+    requests.exceptions.InvalidSchema,
+    requests.exceptions.MissingSchema,
+    requests.exceptions.URLRequired,
+    requests.exceptions.InvalidURL,
+)
 
 
 class QuotaExhaustedError(RuntimeError):
@@ -543,6 +569,7 @@ class MockLLMAdapter(LLMAdapter):
     def generate(self, prompt: str, model_name: str, max_tokens: int = 2048, temperature: float = 0.3, **kwargs) -> str:
         with self._count_lock:
             self.call_count += 1
+        started = time.monotonic()
 
         # Round 27: 先算 content 再统一 return，便于末尾记录 mock token 估算
         if "考据专家" in prompt and "典故来源" in prompt:
@@ -560,7 +587,25 @@ class MockLLMAdapter(LLMAdapter):
             content = f"[Mock Response #{self.call_count}] 模拟输出"
 
         # Round 27: mock 后端按 len//4 估算（与 Round 13 一致；mock 仅为本地测试）
-        self.record_usage(len(prompt) // 4, len(content) // 4)
+        prompt_tokens = len(prompt) // 4
+        completion_tokens = len(content) // 4
+        self.record_usage(prompt_tokens, completion_tokens)
+        record_llm_call(
+            backend="mock",
+            provider="mock",
+            model=model_name,
+            role=str(getattr(self, "_sagatrans_role", "") or ""),
+            input_tokens=prompt_tokens,
+            output_tokens=completion_tokens,
+            token_source="mock_estimate",
+            status="ok",
+            latency_ms=int((time.monotonic() - started) * 1000),
+            prompt=prompt,
+            response=content,
+            effort=kwargs.get("effort"),
+            max_tokens=max_tokens,
+            temperature=temperature,
+        )
         return content
 
     def _mock_reference_response(self) -> str:
@@ -727,7 +772,65 @@ class OpenAICompatibleAdapter(LLMAdapter):
             limiter["last"] = time.time()
         last_error = None
         upstream_unavailable = False
+        transport_attempt = 0
+        request_logged = False
+
+        def _log_usage(status: str, *, response=None, usage_payload=None,
+                       output_text=None, http_status=None,
+                       request_started=None) -> None:
+            nonlocal request_logged
+            request_logged = True
+            usage = usage_payload or {}
+            prompt_tokens = None
+            completion_tokens = None
+            total_tokens = None
+            cached_tokens = None
+            reasoning_tokens = None
+            token_source = "unavailable"
+            if usage:
+                prompt_tokens = usage.get("prompt_tokens")
+                completion_tokens = usage.get("completion_tokens")
+                total_tokens = usage.get("total_tokens")
+                if prompt_tokens is not None and completion_tokens is not None:
+                    token_source = "provider_usage"
+                prompt_details = usage.get("prompt_tokens_details") or {}
+                completion_details = usage.get("completion_tokens_details") or {}
+                if isinstance(prompt_details, dict):
+                    cached_tokens = prompt_details.get("cached_tokens")
+                if isinstance(completion_details, dict):
+                    reasoning_tokens = completion_details.get("reasoning_tokens")
+            record_llm_call(
+                backend="openai_api",
+                provider=self._get_limiter_key(self.api_base),
+                model=payload.get("model") or model_name,
+                role=str(getattr(self, "_sagatrans_role", "") or ""),
+                input_tokens=prompt_tokens,
+                output_tokens=completion_tokens,
+                total_tokens=total_tokens,
+                cached_input_tokens=cached_tokens,
+                reasoning_tokens=reasoning_tokens,
+                token_source=token_source,
+                status=status,
+                http_status=http_status if http_status is not None else getattr(response, "status_code", None),
+                latency_ms=(
+                    int((time.monotonic() - request_started) * 1000)
+                    if request_started is not None else None
+                ),
+                prompt=prompt,
+                response=output_text,
+                effort=effort,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                transport_attempt=transport_attempt,
+                extra={"api_base_host": urlparse(self.api_base).netloc},
+            )
+
         for attempt in range(self.max_retries):
+            response = None
+            usage = {}
+            request_started = time.monotonic()
+            transport_attempt += 1
+            request_logged = False
             try:
                 response = self._requests.post(
                     f"{self.api_base}/chat/completions",
@@ -748,6 +851,13 @@ class OpenAICompatibleAdapter(LLMAdapter):
                           f"（model={payload.get('model')}）→ 剥离后重试"
                           f" | body: {response.text[:160]}",
                           file=sys.stderr, flush=True)
+                    _log_usage(
+                        "http_400_unsupported_effort", response=response,
+                        http_status=400, request_started=request_started,
+                    )
+                    request_started = time.monotonic()
+                    transport_attempt += 1
+                    request_logged = False
                     response = self._requests.post(
                         f"{self.api_base}/chat/completions",
                         headers=self.headers,
@@ -765,6 +875,10 @@ class OpenAICompatibleAdapter(LLMAdapter):
                     if response.status_code == 429:
                         self._consecutive_429 += 1
                     if response.status_code != 429 or self._consecutive_429 >= 2:
+                        _log_usage(
+                            "quota_exhausted", response=response,
+                            request_started=request_started,
+                        )
                         raise QuotaExhaustedError(
                             f"HTTP {response.status_code} 配额/限流持续耗尽"
                             f"（model={payload.get('model')}）: {response.text[:160]}"
@@ -772,9 +886,17 @@ class OpenAICompatibleAdapter(LLMAdapter):
                 # 429 是限流（属于 4xx 但应重试），其他 4xx 是客户端错误；5xx 由 raise_for_status 抛出后被外层重试逻辑捕获
                 if 400 <= response.status_code < 500 and response.status_code != 429:
                     if response.status_code == 422 and _SENSITIVE_HINT_RE.search(response.text[:600]):
+                        _log_usage(
+                            "content_sensitive", response=response,
+                            request_started=request_started,
+                        )
                         raise ContentSensitiveError(
                             f"API 客户端错误 422 (content_sensitive): {response.text[:200]}"
                         )
+                    _log_usage(
+                        f"http_{response.status_code}", response=response,
+                        request_started=request_started,
+                    )
                     raise RuntimeError(f"API 客户端错误 {response.status_code}: {response.text[:200]}")
                 response.raise_for_status()
                 self._consecutive_429 = 0
@@ -820,12 +942,48 @@ class OpenAICompatibleAdapter(LLMAdapter):
                         f"模型仅输出推理、无正文（reasoning={len(reasoning)} chars）——"
                         f"疑似 thinking 耗尽 max_tokens，判定调用失败"
                     )
+                _log_usage(
+                    "ok", response=response, usage_payload=usage,
+                    output_text=content, http_status=200,
+                    request_started=request_started,
+                )
                 return content
             except RuntimeError:
+                if not request_logged:
+                    _log_usage(
+                        "invalid_response", response=response,
+                        usage_payload=usage,
+                        output_text=(response.text if response is not None else None),
+                        request_started=request_started,
+                    )
                 raise
             except Exception as e:
                 last_error = e
+                if _is_local_request_config_error(e):
+                    if not request_logged:
+                        _log_usage(
+                            "local_transport_config_error",
+                            response=response,
+                            output_text=str(e),
+                            request_started=request_started,
+                        )
+                    raise RuntimeError(_local_request_config_message(e)) from e
                 upstream_unavailable = _is_upstream_unavailable_error(e)
+                if not request_logged:
+                    if response is None:
+                        error_status = "transport_error"
+                    else:
+                        try:
+                            code = int(response.status_code)
+                        except (TypeError, ValueError):
+                            code = 0
+                        error_status = f"http_{code}" if code >= 400 else "invalid_response"
+                    _log_usage(
+                        error_status, response=response,
+                        usage_payload=usage,
+                        output_text=(response.text if response is not None else str(e)),
+                        request_started=request_started,
+                    )
                 if attempt < self.max_retries - 1:
                     wait_time = self.retry_delay * (2 ** attempt) + random.uniform(0, 1)
                     print(f"⚠️ API 调用失败 (尝试 {attempt + 1}/{self.max_retries}): {e}, {wait_time:.1f}s 后重试...")
@@ -927,8 +1085,37 @@ class FallbackRoleAdapter(LLMAdapter):
 
 
 
+def _is_local_request_config_error(exc: BaseException) -> bool:
+    """True for request errors caused by local URL/proxy configuration.
+
+    ``requests`` raises ``InvalidSchema`` before any network I/O when a SOCKS
+    proxy is configured but PySocks is absent.  Treating that as an upstream
+    outage would retry three times and permanently demote a healthy role to
+    its fallback, so these errors must fail fast with an actionable message.
+    """
+    return isinstance(exc, _LOCAL_REQUEST_CONFIG_ERRORS)
+
+
+
+def _local_request_config_message(exc: BaseException) -> str:
+    """Build an operator-facing message without pretending upstream is down."""
+    detail = str(exc)
+    if "Missing dependencies for SOCKS support" in detail:
+        return (
+            "本地 HTTP 传输配置错误（非上游故障）：当前解释器缺少 SOCKS 支持"
+            f"（{sys.executable}）。请在该解释器安装 PySocks，例如 "
+            f"`{sys.executable} -m pip install 'PySocks>=1.7.1'`；"
+            "或取消 ALL_PROXY/HTTPS_PROXY 的 socks:// 配置。"
+            f" 原始错误: {detail}"
+        )
+    return f"本地 HTTP 传输配置错误（非上游故障，已停止重试）: {detail}"
+
+
+
 def _is_upstream_unavailable_error(exc: BaseException) -> bool:
     """Return True only for transport failures and persistent 5xx responses."""
+    if _is_local_request_config_error(exc):
+        return False
     if not isinstance(exc, requests.RequestException):
         return False
     response = getattr(exc, "response", None)
@@ -939,6 +1126,7 @@ def _is_upstream_unavailable_error(exc: BaseException) -> bool:
     except (TypeError, ValueError):
         return True
     return status >= 500 or status in (408, 425)
+
 
 
 def _map_effort_for_fallback(effort: str, levels: tuple) -> Optional[str]:
@@ -955,6 +1143,7 @@ def _map_effort_for_fallback(effort: str, levels: tuple) -> Optional[str]:
     return cand if cand in levels else None
 
 
+
 def _fallback_levels_for(api_base: str, model_name: str) -> tuple:
     """推断 fallback 目标的合法档位集合（供降级映射用；失败时返回空=原样透传）。"""
     try:
@@ -965,30 +1154,35 @@ def _fallback_levels_for(api_base: str, model_name: str) -> tuple:
         return ()
 
 
-def _build_single_client(role_cfg: Dict[str, Any]) -> LLMAdapter:
+
+def _build_single_client(role_cfg: Dict[str, Any], role: str = "") -> LLMAdapter:
     """构建单一角色的底层适配器（不含 fallback 包装）。"""
     backend = role_cfg.get("backend", "mock")
     if backend == "mock":
-        return MockLLMAdapter()
-    if backend in ("openai_api", "ollama", "nim", "mistral", "custom"):
+        client: LLMAdapter = MockLLMAdapter()
+    elif backend in ("openai_api", "ollama", "nim", "mistral", "custom"):
         section = _config.openai_api if hasattr(_config, "openai_api") else {}
         # P4-8: 优先读 role_cfg 内的 per-role 超时配置，回退全局 openai_api
-        return OpenAICompatibleAdapter(
+        client = OpenAICompatibleAdapter(
             api_base=role_cfg.get("api_base") or section.get("api_base", "http://127.0.0.1:1234/v1"),
             api_key=role_cfg.get("api_key") or section.get("api_key", "lm-studio"),
             max_retries=role_cfg.get("max_retries", section.get("max_retries", 3)),
             retry_delay=role_cfg.get("retry_delay", section.get("retry_delay", 2.0)),
             request_timeout=role_cfg.get("request_timeout", section.get("request_timeout", 300)),
         )
-    raise ValueError(f"不支持的 backend: {backend}")
+    else:
+        raise ValueError(f"不支持的 backend: {backend}")
+    client._sagatrans_role = str(role or "")
+    return client
 
 
-def _build_role_client(role_cfg: Dict[str, Any]) -> LLMAdapter:
+
+def _build_role_client(role_cfg: Dict[str, Any], role: str = "") -> LLMAdapter:
     """构建角色客户端；配置了 `fallback_role` 时套配额降级包装器（Round 129）。
 
     fallback 目标须为普通角色（自身无 fallback_role，避免链式递归）；mock 后端跳过。
     """
-    client = _build_single_client(role_cfg)
+    client = _build_single_client(role_cfg, role=role)
     fb_role = str(role_cfg.get("fallback_role") or "").strip()
     if not fb_role:
         return client
@@ -999,7 +1193,7 @@ def _build_role_client(role_cfg: Dict[str, Any]) -> LLMAdapter:
         return client
     if fb_cfg.get("backend", "mock") == "mock" or fb_cfg.get("fallback_role"):
         return client
-    fb_client = _build_single_client(fb_cfg)
+    fb_client = _build_single_client(fb_cfg, role=fb_role)
     return FallbackRoleAdapter(
         primary=client,
         fallback=fb_client,
@@ -1010,6 +1204,7 @@ def _build_role_client(role_cfg: Dict[str, Any]) -> LLMAdapter:
             fb_cfg.get("api_base", ""), fb_cfg.get("model_name", "")
         ),
     )
+
 
 
 def get_llm_client(role: str) -> LLMAdapter:
@@ -1024,12 +1219,13 @@ def get_llm_client(role: str) -> LLMAdapter:
             del _client_instances[k]
         role_cfg = {"backend": "mock", "default_params": {}}
         if role not in _client_instances:
-            _client_instances[role] = _build_role_client(role_cfg)
+            _client_instances[role] = _build_role_client(role_cfg, role=role)
         return _client_instances[role]
     if role not in _client_instances:
         role_cfg = _config.get_role_config(role)
-        _client_instances[role] = _build_role_client(role_cfg)
+        _client_instances[role] = _build_role_client(role_cfg, role=role)
     return _client_instances[role]
+
 
 
 def get_llm_client_for_task(task_name: str) -> LLMAdapter:
@@ -1037,9 +1233,11 @@ def get_llm_client_for_task(task_name: str) -> LLMAdapter:
     return get_llm_client(_config.get_task_role(task_name))
 
 
+
 def get_role_model_name(role: str) -> str:
     cfg = _config.get_role_config(role)
     return cfg.get("model_name", "")
+
 
 
 def get_task_extra_body(task_name: str) -> Dict[str, Any]:
@@ -1056,6 +1254,7 @@ def get_task_extra_body(task_name: str) -> Dict[str, Any]:
         return dict(body) if isinstance(body, dict) else {}
     except Exception:
         return {}
+
 
 
 # Section 3 — Scheduler 任务调度器
@@ -2626,6 +2825,7 @@ def query_high_confidence_entities(conn) -> List[Tuple[str, str, str, str]]:
     return out
 
 
+
 def query_reviewable_entities(conn) -> List[Tuple[str, str]]:
     """返回所有非待核查实体 (canonical_name, source_names_json, variant_names_json)。
 
@@ -2657,6 +2857,7 @@ def query_reviewable_entities(conn) -> List[Tuple[str, str]]:
         out.append((canonical, json.dumps(hard, ensure_ascii=False),
                     json.dumps(safe_vars, ensure_ascii=False)))
     return out
+
 
 
 def get_sibling_canonicals_by_source(conn) -> Dict[str, Set[str]]:
@@ -2692,6 +2893,7 @@ def get_sibling_canonicals_by_source(conn) -> Dict[str, Set[str]]:
     return out
 
 
+
 def detect_cross_person_conflicts(conn) -> Dict[str, List[str]]:
     """Round 71: 检测 entity_registry 中 source_name 跨人物冲突 (含 pending_review).
 
@@ -2703,6 +2905,7 @@ def detect_cross_person_conflicts(conn) -> Dict[str, List[str]]:
     """
     siblings = get_sibling_canonicals_by_source(conn)
     return {sn: sorted(cs) for sn, cs in siblings.items() if len(cs) >= 2}
+
 
 
 def seed_entity_variants(conn, variants: Optional[Dict[str, List[str]]] = None):
@@ -2732,6 +2935,7 @@ def seed_entity_variants(conn, variants: Optional[Dict[str, List[str]]] = None):
             (json.dumps(merged, ensure_ascii=False), vid),
         )
     conn.commit()
+
 
 
 # Section 5 — SmartChunker 文本切分器
@@ -4414,10 +4618,16 @@ Schema 要求：
         # ───── T2 typesafe-ai 路径 ─────
         from src.judges.typesafe_backend import FallbackBackend, JevBackend, OpenAICompatBackend, MockBackend
         from src.judges.judge import build_state
-        from src.judges.primitives import build_question_set, apply_entity_presence_override
+        from src.judges.primitives import (
+            apply_entity_presence_override,
+            build_per_entity_questions,
+            build_question_set,
+            triage_entity_presence,
+        )
         from src.judges.verdict import synthesize_verdict
         from src.judges import get_backend
 
+        entity_mode = _config.typesafe_entity_question_mode
         try:
             backend = get_backend()
             state = build_state(
@@ -4432,7 +4642,6 @@ Schema 要求：
 
             # Round 61: per-entity atomic Noul 拆分 — Jev 在小 context 上单独判断每个实体
             # Round 105 P2-3: entity_registry_full 始终构造，供 synthesize_verdict 映射违规实体
-            from src.judges.primitives import build_per_entity_questions
             entity_registry_full: Dict[str, Dict[str, Any]] = {}
             for source_name, canonical in (entity_registry or {}).items():
                 variants = (entity_variants or {}).get(source_name, []) or []
@@ -4444,8 +4653,24 @@ Schema 要求：
                     "canonical": _canon_critic,
                     "variants": variants,
                 }
-            if entity_variants:
+            local_present_answers: Dict[str, Any] = {}
+            absent_registry: Dict[str, Dict[str, Any]] = {}
+            entity_stats = {"total": 0, "present": 0, "absent": 0}
+            entity_questions_asked = 0
+            if entity_mode == "hybrid":
+                local_present_answers, absent_registry, entity_stats = triage_entity_presence(
+                    entity_registry_full, lit_trans
+                )
+                per_entity_q = build_per_entity_questions(
+                    entity_registry_full,
+                    only_source_names=set(absent_registry),
+                )
+                entity_questions_asked = len(per_entity_q)
+                if per_entity_q:
+                    questions.update(per_entity_q)
+            elif entity_variants:
                 per_entity_q = build_per_entity_questions(entity_registry_full)
+                entity_questions_asked = len(per_entity_q)
                 if per_entity_q:
                     questions.update(per_entity_q)
 
@@ -4559,6 +4784,12 @@ Schema 要求：
                         raise primary_error
                     raise RuntimeError("所有 backend 都未产出答案")
 
+            # Round 162: hybrid 模式下，本地已确认出现的实体答案直接并入。
+            # 这些实体在旧路径也会被 Round 110 护栏覆盖为 noul=1.0/conf=1.0，
+            # 因此只是省掉确定性的 LLM 提问，不改变最终聚合语义。
+            if entity_mode == "hybrid" and local_present_answers:
+                answers.update(local_present_answers)
+
             # Round 110: per-entity 确定性护栏 — 规范名/变体确已出现时覆盖 LLM 假阳性
             # （ch08 chunk001: Jev 超时回落 openai_compat 后把 "The manager" 判为违规
             #  noul=0.00，而润色稿含「经理」→ entity_consistency 被 max 聚合打到 0
@@ -4573,6 +4804,14 @@ Schema 要求：
                     for o in presence_overrides[:5]
                 )
                 print(f"🛡️ [Critic Agent] {chunk_id} per-entity 假阳性护栏: {detail}")
+
+            backend_diagnostics.update({
+                "entity_question_mode": entity_mode,
+                "entity_questions_asked": entity_questions_asked,
+                "entity_questions_skipped": entity_stats["present"],
+                "entity_present_local": entity_stats["present"],
+                "entity_absent_local": entity_stats["absent"],
+            })
 
             # Round 8: 阈值从 config.typesafe_thresholds 读取（默认用 verdict.DEFAULT_THRESHOLDS）
             # 让运维可调 Jev reject 门槛，避免 literal_residue/semantic_loss 在边界值（0.5±）误触发 retry
@@ -5575,6 +5814,21 @@ class TranslationPipeline:
         # Round 100 P2: _compute_avg_score 缓存 (key=id(critic_report))
         self._avg_score_cache: Dict[int, float] = {}
 
+    def _usage_scope_for(self, task: Dict[str, Any], stage: str, task_type: str):
+        """Attach one logical call id to every model request in this stage attempt."""
+        task = task if isinstance(task, dict) else {}
+        return usage_scope(
+            chapter_id=getattr(self, "chapter_id", "") or "",
+            chunk_id=task.get("chunk_id") or "",
+            stage=stage,
+            task_type=task_type,
+            scheduler_retry=task.get("retries", 0),
+            quality_retry=task.get("quality_retries", 0),
+            backtrack_round=task.get("backtrack_rounds", 0),
+            rescue_attempt=task.get("rescue_attempts", 0),
+            logical_call_id=new_logical_call_id(str(stage or "stage").lower()),
+        )
+
     # Round 92: 最佳文学稿追踪 + fallback 选择
     # Round 100 P2: 实例方法 (非 staticmethod), 因为需要访问 self._avg_score_cache
     # Round 103 P1: 改为 classmethod, 兼容测试
@@ -5840,8 +6094,10 @@ class TranslationPipeline:
                 literary_translation=text_b, style_guide_stats=style,
                 entity_registry=entity_registry,
             )
-            answers_a = backend.evaluate(state_a, questions, timeout=eff_timeout)
-            answers_b = backend.evaluate(state_b, questions, timeout=eff_timeout)
+            with self._usage_scope_for(
+                    {"chunk_id": chunk_id}, "JUDGING", "pairwise_arbitration"):
+                answers_a = backend.evaluate(state_a, questions, timeout=eff_timeout)
+                answers_b = backend.evaluate(state_b, questions, timeout=eff_timeout)
             result = arbitrate_answers(
                 answers_a, answers_b,
                 min_confidence=float(cfg.get("min_confidence", 0.6)),
@@ -6262,11 +6518,13 @@ class TranslationPipeline:
         if not text:
             return None
         try:
-            report = self.critic_agent.process_chunk(
-                chunk_id, source_text, raw_text or "", text, self.style_guide,
-                entity_registry=self._build_entity_registry_for_rewriter(source_text),
-                entity_variants=self._build_entity_variants_for_critic(source_text),
-            )
+            with self._usage_scope_for(
+                    {"chunk_id": chunk_id}, "AUDITING", "dual_draft_critic"):
+                report = self.critic_agent.process_chunk(
+                    chunk_id, source_text, raw_text or "", text, self.style_guide,
+                    entity_registry=self._build_entity_registry_for_rewriter(source_text),
+                    entity_variants=self._build_entity_variants_for_critic(source_text),
+                )
             avg = self._compute_avg_score(report)
             return float(avg) if avg else None
         except Exception:
@@ -6298,8 +6556,10 @@ class TranslationPipeline:
                 literary_translation=text_b, style_guide_stats=style,
                 entity_registry=entity_registry,
             )
-            answers_a = backend.evaluate(state_a, questions, timeout=eff_timeout)
-            answers_b = backend.evaluate(state_b, questions, timeout=eff_timeout)
+            with self._usage_scope_for(
+                    {"chunk_id": chunk_id}, "JUDGING", "dual_draft_pairwise"):
+                answers_a = backend.evaluate(state_a, questions, timeout=eff_timeout)
+                answers_b = backend.evaluate(state_b, questions, timeout=eff_timeout)
             result = arbitrate_answers(
                 answers_a, answers_b,
                 min_confidence=float(cfg.get("min_confidence", 0.6)),
@@ -6344,25 +6604,27 @@ class TranslationPipeline:
         alt_role = cfg.get("alternate_role") or "primary"
         base_role = cfg.get("base_role") or _config.get_task_role("literary_rewrite")
         try:
-            draft_b_raw = self.rewriter_agent.process_chunk(
-                chunk_id, raw_text, self.style_guide, source_text,
-                prev_lit_text=prev_lit_text,
-                reject_reason=reject_reason,
-                critic_feedback=critic_feedback,
-                entity_feedback=entity_feedback,
-                entity_registry=self._build_entity_registry_for_rewriter(source_text),
-                retry_count=0,
-                all_feedback=all_feedback,
-                specific_edits=specific_edits,
-                narrative_memory=narrative_memory,
-                low_dims=low_dims,
-                skipped_dimensions=skipped_dimensions,
-                verse_note=self._verse_note_for(chunk_id, source_text),
-                judgment_context=getattr(self._judgment_context_for(chunk_id, source_text), "block", ""),
-                review_fix_context=self._review_fix_context_for(chunk_id),
-                model_role=alt_role,
-                model_effort=cfg.get("alternate_effort"),
-            )
+            with self._usage_scope_for(
+                    {"chunk_id": chunk_id}, "REWRITING_LITERARY", "dual_draft_rewrite"):
+                draft_b_raw = self.rewriter_agent.process_chunk(
+                    chunk_id, raw_text, self.style_guide, source_text,
+                    prev_lit_text=prev_lit_text,
+                    reject_reason=reject_reason,
+                    critic_feedback=critic_feedback,
+                    entity_feedback=entity_feedback,
+                    entity_registry=self._build_entity_registry_for_rewriter(source_text),
+                    retry_count=0,
+                    all_feedback=all_feedback,
+                    specific_edits=specific_edits,
+                    narrative_memory=narrative_memory,
+                    low_dims=low_dims,
+                    skipped_dimensions=skipped_dimensions,
+                    verse_note=self._verse_note_for(chunk_id, source_text),
+                    judgment_context=getattr(self._judgment_context_for(chunk_id, source_text), "block", ""),
+                    review_fix_context=self._review_fix_context_for(chunk_id),
+                    model_role=alt_role,
+                    model_effort=cfg.get("alternate_effort"),
+                )
         except TypeError:
             return draft_a
         except Exception as e:
@@ -9416,7 +9678,9 @@ class TranslationPipeline:
             try:
                 chunk_id = task['chunk_id']
                 source_text = task['text_content']
-                self.ref_agent.process_chunk(chunk_id, source_text, affected_chunks=[chunk_id])
+                with self._usage_scope_for(task, "EXTRACTING_TERMS", "reference_extraction"):
+                    self.ref_agent.process_chunk(
+                        chunk_id, source_text, affected_chunks=[chunk_id])
                 self._llm_call_counter["reference_extraction"] += 1  # Round 13
                 success_ids.append(chunk_id)
             except Exception as e:
@@ -9438,7 +9702,8 @@ class TranslationPipeline:
                 chunk_id = task['chunk_id']
                 source_text = task['text_content']
                 self._seed_pun_decisions(source_text)  # L2: pun_watchlist 命中即强制落 decision_db
-                raw_text = self._run_raw_translator(source_text, chunk_id)
+                with self._usage_scope_for(task, "TRANSLATING_RAW", "literal_translation"):
+                    raw_text = self._run_raw_translator(source_text, chunk_id)
                 self._llm_call_counter["literal_translation"] += 1  # Round 13
                 # Round 96 P2: 检查 raw_text 是否真的是中文 (LLM 偶发返回英文源文)
                 raw_cjk = compute_cjk_ratio(raw_text) if raw_text else 0.0
@@ -9653,25 +9918,26 @@ class TranslationPipeline:
                         self._save_intermediate(chunk_id, "judgment_injection", _jctx.as_dict())
                     except Exception:
                         pass
-                raw_result = self.rewriter_agent.process_chunk(
-                    chunk_id, raw_text, self.style_guide, source_text,
-                    prev_lit_text=prev_lit_text,
-                    reject_reason=reject_reason,
-                    critic_feedback=critic_feedback,
-                    entity_feedback=entity_feedback,        # 回路修复
-                    entity_registry=entity_registry_for_rewriter,  # 回路修复
-                    retry_count=quality_retries,
-                    all_feedback=all_feedback,
-                    specific_edits=specific_edits,
-                    narrative_memory=narrative_memory,
-                    low_dims=low_dims,
-                    skipped_dimensions=skipped_dimensions,  # Round 64
-                    verse_note=self._verse_note_for(chunk_id, source_text),  # Round 119 L1
-                    judgment_context=_jblock,
-                    review_fix_context=_review_fix_block,
-                    model_role=model_role,  # Round 116: 停滞换模型
-                    model_effort=model_effort,  # Round 129: 换模型加档
-                )
+                with self._usage_scope_for(task, "REWRITING_LITERARY", "literary_rewriting"):
+                    raw_result = self.rewriter_agent.process_chunk(
+                        chunk_id, raw_text, self.style_guide, source_text,
+                        prev_lit_text=prev_lit_text,
+                        reject_reason=reject_reason,
+                        critic_feedback=critic_feedback,
+                        entity_feedback=entity_feedback,        # 回路修复
+                        entity_registry=entity_registry_for_rewriter,  # 回路修复
+                        retry_count=quality_retries,
+                        all_feedback=all_feedback,
+                        specific_edits=specific_edits,
+                        narrative_memory=narrative_memory,
+                        low_dims=low_dims,
+                        skipped_dimensions=skipped_dimensions,  # Round 64
+                        verse_note=self._verse_note_for(chunk_id, source_text),  # Round 119 L1
+                        judgment_context=_jblock,
+                        review_fix_context=_review_fix_block,
+                        model_role=model_role,  # Round 116: 停滞换模型
+                        model_effort=model_effort,  # Round 129: 换模型加档
+                    )
                 # process_chunk 返回 (lit_text, self_review) 元组
                 if isinstance(raw_result, tuple):
                     lit_text, self_review = raw_result
@@ -10792,11 +11058,12 @@ class TranslationPipeline:
                 entity_variants_for_critic = self._build_entity_variants_for_critic(source_text)
                 # Round 65: 每次 rewriter retry 都会触发新一轮 critic_scoring，计入实际调用次数
                 self._llm_call_counter["critic_scoring"] += 1 + quality_retries
-                critic_report = self.critic_agent.process_chunk(
-                    chunk_id, source_text, raw_text, lit_text, self.style_guide,
-                    entity_registry=entity_registry_for_critic,
-                    entity_variants=entity_variants_for_critic,
-                )
+                with self._usage_scope_for(task, "AUDITING", "critic_scoring"):
+                    critic_report = self.critic_agent.process_chunk(
+                        chunk_id, source_text, raw_text, lit_text, self.style_guide,
+                        entity_registry=entity_registry_for_critic,
+                        entity_variants=entity_variants_for_critic,
+                    )
 
                 # Q3 修复：Critic LLM 偶发拼错评分维度名（如 voice_consistence），
                 # 归一化后再入库，避免脏维度名在 Judge 阈值查表时被静默忽略。
@@ -11179,12 +11446,13 @@ class TranslationPipeline:
 
                 # Round 65: 每次 rewriter retry 都会触发新一轮 judge_decision，计入实际调用次数
                 self._llm_call_counter["judge_decision"] += 1 + quality_retries
-                judge_result = self.judge_agent.process_chunk(
-                    chunk_id, source_text, lit_text, critic_report,
-                    affected_chunks=[chunk_id],
-                    rewriter_self_review=self_review,
-                    verse_note=self._verse_note_for(chunk_id, source_text),  # Round 119 L1
-                )
+                with self._usage_scope_for(task, "JUDGING", "judge_decision"):
+                    judge_result = self.judge_agent.process_chunk(
+                        chunk_id, source_text, lit_text, critic_report,
+                        affected_chunks=[chunk_id],
+                        rewriter_self_review=self_review,
+                        verse_note=self._verse_note_for(chunk_id, source_text),  # Round 119 L1
+                    )
 
                 # Round 93: judge REJECT 后检查是否"连续下降" — 若连续 3 次 retry 分数递减,
                 # 跳过 rewriter fallback, 直接用 best_lit 写入 final. 节省 ~2 次重试 LLM 调用
@@ -11520,6 +11788,7 @@ def _levenshtein_distance(s1: str, s2: str) -> int:
     return prev_row[-1]
 
 
+
 def run_golden_test(
     ab_override: Optional[Dict[str, Any]] = None,
     report_path: Optional[Any] = None,
@@ -11534,9 +11803,9 @@ def run_golden_test(
     覆盖直译阶段的模型与 effort 档位；report_path 可指定本轮报告输出路径
     （默认 output/golden_test_report.json）。source_text/source_id 允许把同一
     段代表章节喂入两个对照臂；judgment_context_provider 只在本次运行临时注入
-    Round 131 判断层切片，不改变 profile 或 config。``db_path`` lets a
-    diagnostic caller point the evaluator at an isolated snapshot instead of
-    the production decision DB.
+    Round 131 判断层切片，不改变 profile 或 config。默认运行时把生产
+    ``db/decision_db.sqlite`` 备份到临时库，所有 golden 写入只落在临时库；
+    ``db_path`` 仅供已自行准备隔离库的诊断调用方显式覆盖。
     """
     ab = dict(ab_override or {})
     print("=" * 60)
@@ -11564,8 +11833,20 @@ def run_golden_test(
     print(f"✂️ 切分为 {len(chunks)} 个块")
 
     literal_role = ab.get("role") or _config.get_task_role("literal_translation")
+    db_is_explicit = db_path is not None
+    temp_db_dir = None
+    if db_path is None:
+        # Golden/reference extraction writes Decisions and entity aliases.
+        # A diagnostic run must never contaminate the production registry.
+        # Snapshot the current DB first so the test still sees book context,
+        # then let every write land in a private temporary copy.
+        temp_db_dir = tempfile.TemporaryDirectory(prefix="sagatrans_golden_db_")
+        db_path = _snapshot_sqlite_database(
+            root_dir / "db" / "decision_db.sqlite",
+            Path(temp_db_dir.name) / "decision_db.sqlite",
+        )
     evaluator = GoldenSetEvaluator(
-        db_path=str(db_path) if db_path else str(root_dir / "db" / "decision_db.sqlite"),
+        db_path=str(db_path),
         literal_role=literal_role,
     )
     if ab:
@@ -11689,13 +11970,26 @@ def run_golden_test(
                 "pass_rate": pass_count / max(total_chunks, 1),
                 "avg_style_collapse_rate": avg_collapse,
                 "avg_style_preservation": avg_preservation,
+                "decision_db_mode": "explicit" if db_is_explicit else "temporary_snapshot",
                 "ab_stats": summarize_golden_results(all_results),
             },
             "details": all_results
         }, f, ensure_ascii=False, indent=2)
 
     print(f"\n📄 详细报告已保存: {output_file}")
+    # DecisionEngine owns a thread-local SQLite connection and has no close
+    # API.  Close the active handle best-effort before deleting the lease.
+    try:
+        _local = getattr(getattr(evaluator, "db", None), "_local", None)
+        _conn = getattr(_local, "conn", None)
+        if _conn is not None:
+            _conn.close()
+    except Exception:
+        pass
+    if temp_db_dir is not None:
+        temp_db_dir.cleanup()
     return all_results
+
 
 
 def _extract_confidence_source(judge_result: Dict[str, Any]) -> str:
@@ -11712,6 +12006,7 @@ def _extract_confidence_source(judge_result: Dict[str, Any]) -> str:
     if backend == "legacy":
         return "_uncalibrated"
     return str(backend)
+
 
 
 def summarize_golden_results(results: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -11758,6 +12053,7 @@ def summarize_golden_results(results: List[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
+
 def recommend_golden_combo(
     combos: Dict[str, Dict[str, Any]],
     min_calibrated: float = 0.5,
@@ -11802,6 +12098,7 @@ def recommend_golden_combo(
         "reason": "best_calibrated_pass_rate",
         "calibrated_candidates": calibrated,
     }
+
 
 
 def run_golden_ab(
@@ -11864,6 +12161,7 @@ def run_golden_ab(
         print(f"⚠️ 无推荐: {recommendation.get('note')}")
     print(f"📄 A/B 报告已保存: {out}")
     return report
+
 
 
 def compare_injection_arms(
@@ -11939,6 +12237,7 @@ def compare_injection_arms(
     }
 
 
+
 def _snapshot_sqlite_database(source: Path, dest: Path) -> Path:
     """Make a consistent, independent SQLite snapshot for one A/B arm.
 
@@ -11964,6 +12263,7 @@ def _snapshot_sqlite_database(source: Path, dest: Path) -> Path:
     finally:
         src_con.close()
     return dest
+
 
 
 def run_injection_ab(
@@ -12090,6 +12390,7 @@ def run_injection_ab(
     return report
 
 
+
 def get_system_memory() -> dict:
     """获取系统内存信息"""
     mem = psutil.virtual_memory()
@@ -12099,6 +12400,7 @@ def get_system_memory() -> dict:
         "used_gb": mem.used / (1024**3),
         "percent": mem.percent
     }
+
 
 
 def get_process_memory() -> dict:
@@ -12112,11 +12414,13 @@ def get_process_memory() -> dict:
     }
 
 
+
 def simulate_memory_load(target_gb: float):
     """模拟内存负载（分配大量内存）"""
     print(f"📦 分配 {target_gb:.1f}GB 内存模拟负载...")
     data = bytearray(int(target_gb * 1024 * 1024 * 1024))
     return data
+
 
 
 def run_golden_gate(use_ab: bool = False):
@@ -12229,6 +12533,7 @@ def run_golden_gate(use_ab: bool = False):
         return False
 
 
+
 def test_memory_pressure():
     """运行 5 项内存压力测试"""
     print("=" * 60)
@@ -12309,6 +12614,7 @@ def test_memory_pressure():
     print("=" * 60)
 
 
+
 # Section 9 — 辅助入口
 # ────────────────────────────────────────────────────────────────────
 
@@ -12387,6 +12693,7 @@ def init_project(chapter_id: str = "ch01", force: bool = False) -> bool:
     return True
 
 
+
 def debug_db():
     """调试工具：查看数据库中的任务状态"""
     root_dir = Path(__file__).resolve().parent.parent
@@ -12405,6 +12712,7 @@ def debug_db():
     conn.close()
 
 
+
 # Section 10 — 统一入口
 # ────────────────────────────────────────────────────────────────────
 
@@ -12415,8 +12723,8 @@ def main():
     import argparse
     parser = argparse.ArgumentParser(description="SagaTrans — AI 文学语义编译系统")
     parser.add_argument("command", nargs="?", default="pipeline",
-                        choices=["pipeline", "init", "golden", "golden-gate", "memory", "debug", "split", "consistency", "consolidate", "finalize", "lint", "gate", "style-profile", "story-graph", "story-graph-query", "setup-payoff-audit", "drift-audit", "notes-normalize", "proofread", "book-repair", "book-link-audit", "pending-reconcile", "name-only-fastpath", "completed-name-repair", "confirmed-term-drift-repair", "name-authority-audit", "name-authority-align", "decision-authority-align", "decision-target-authority-repair", "locked-target-authority-repair", "term-form-audit", "locked-target-authority-audit", "term-form-contract", "query-gold-set", "requeue", "rescue", "qa-report", "recalibrate-critic"],
-                        help="执行命令: pipeline (默认), init, golden, golden-gate, memory, debug, split, consistency, consolidate, finalize, lint, gate, style-profile, story-graph, story-graph-query, setup-payoff-audit, drift-audit, notes-normalize, proofread, book-repair, book-link-audit, pending-reconcile, name-only-fastpath, completed-name-repair, confirmed-term-drift-repair, name-authority-audit, name-authority-align, decision-authority-align, decision-target-authority-repair, locked-target-authority-repair, term-form-audit, locked-target-authority-audit, term-form-contract, query-gold-set, requeue, rescue, qa-report, recalibrate-critic")
+                        choices=["pipeline", "init", "golden", "golden-gate", "memory", "debug", "split", "consistency", "consolidate", "finalize", "lint", "gate", "style-profile", "story-graph", "story-graph-query", "setup-payoff-audit", "drift-audit", "notes-normalize", "proofread", "book-repair", "book-link-audit", "pending-reconcile", "name-only-fastpath", "completed-name-repair", "confirmed-term-drift-repair", "name-authority-audit", "name-authority-align", "decision-authority-align", "decision-target-authority-repair", "locked-target-authority-repair", "term-form-audit", "locked-target-authority-audit", "term-form-contract", "query-gold-set", "requeue", "rescue", "qa-report", "recalibrate-critic", "usage-report", "usage-reconcile"],
+                        help="执行命令: pipeline (默认), init, golden, golden-gate, memory, debug, split, consistency, consolidate, finalize, lint, gate, style-profile, story-graph, story-graph-query, setup-payoff-audit, drift-audit, notes-normalize, proofread, book-repair, book-link-audit, pending-reconcile, name-only-fastpath, completed-name-repair, confirmed-term-drift-repair, name-authority-audit, name-authority-align, decision-authority-align, decision-target-authority-repair, locked-target-authority-repair, term-form-audit, locked-target-authority-audit, term-form-contract, query-gold-set, requeue, rescue, qa-report, recalibrate-critic, usage-report, usage-reconcile")
     parser.add_argument("--chapter", default="ch01", help="章节 ID (默认: ch01)")
     parser.add_argument("--chapters", default=None,
                         help="style-profile 命令：抽样章节，逗号分隔（默认均匀抽 5 章）")
@@ -12531,6 +12839,30 @@ def main():
                         help="recalibrate-critic 命令：非校准/瞬时失败重试次数（默认 1）")
     parser.add_argument("--state-only", action="store_true",
                         help="name-only-fastpath：允许无文本变化但 pending 已满足的 DIRTY 块，仅以真实重审闭环状态")
+    parser.add_argument("--usage-chapter", default="",
+                        help="usage-report/usage-reconcile：只统计指定章节（默认全部）")
+    parser.add_argument("--usage-chunk", default="",
+                        help="usage-report/usage-reconcile：只统计指定 chunk")
+    parser.add_argument("--usage-run-id", default="",
+                        help="usage-report/usage-reconcile：只统计指定 run_id")
+    parser.add_argument("--usage-stage", default="",
+                        help="usage-report：只统计指定阶段")
+    parser.add_argument("--usage-model", default="",
+                        help="usage-report：只统计指定模型名")
+    parser.add_argument("--usage-group-by", default="stage",
+                        choices=["stage", "model", "provider", "backend", "chapter_id",
+                                 "chunk_id", "run_id", "task_type", "role", "status"],
+                        help="usage-report：聚合维度（默认 stage）")
+    parser.add_argument("--usage-since", default="",
+                        help="usage-report：起始时间（ISO-8601 或 YYYY-MM-DD）")
+    parser.add_argument("--usage-until", default="",
+                        help="usage-report：结束时间（ISO-8601 或 YYYY-MM-DD）")
+    parser.add_argument("--usage-ledger", default="",
+                        help="usage-report/usage-reconcile：账本路径（默认 output/ledger/llm_calls.jsonl）")
+    parser.add_argument("--usage-json-out", default="",
+                        help="usage-report/usage-reconcile：把结构化报告另存为 JSON")
+    parser.add_argument("--require-critic", action="store_true",
+                        help="usage-reconcile：要求每个可读 critic 报告都有账本证据；覆盖率不足判红")
 
     args = parser.parse_args()
 
@@ -12539,6 +12871,13 @@ def main():
     if args.chapter and not re.fullmatch(r'[a-zA-Z0-9_-]{1,32}', args.chapter):
         print(f"❌ 非法 chapter_id: '{args.chapter}' (仅允许字母/数字/下划线/连字符，1-32 字符)", file=sys.stderr)
         sys.exit(1)
+    for _usage_flag, _usage_value in (
+            ("--usage-chapter", args.usage_chapter),
+            ("--usage-chunk", args.usage_chunk),
+            ("--usage-run-id", args.usage_run_id)):
+        if _usage_value and not re.fullmatch(r'[a-zA-Z0-9_-]{1,128}', _usage_value):
+            print(f"❌ 非法 {_usage_flag}: {_usage_value!r}", file=sys.stderr)
+            sys.exit(1)
 
     # Round 158 Phase 0: every CLI run gets a persisted, timestamped task log.
     # Write commands fail closed if the log cannot be created; read-only
@@ -13679,6 +14018,67 @@ def main():
                 for _rc_err in _rc_res["errors"][:12]:
                     print(f"   ❌ {_rc_err}", file=sys.stderr)
             sys.exit(0 if _rc_res.get("ok") else 1)
+        elif args.command == "usage-report":
+            from src.usage_ledger import (
+                build_usage_report,
+                format_usage_report,
+                write_usage_report,
+            )
+            _usage_root = Path(__file__).resolve().parent.parent
+            _usage_ledger_path = (
+                Path(args.usage_ledger).expanduser() if args.usage_ledger else None
+            )
+            _usage_report = build_usage_report(
+                root=_usage_root,
+                ledger_path=_usage_ledger_path,
+                since=args.usage_since,
+                until=args.usage_until,
+                run_id=args.usage_run_id,
+                chapter_id=args.usage_chapter,
+                chunk_id=args.usage_chunk,
+                model=args.usage_model,
+                stage=args.usage_stage,
+                group_by=args.usage_group_by,
+            )
+            print(format_usage_report(_usage_report), end="")
+            if args.usage_json_out:
+                _usage_json = Path(args.usage_json_out).expanduser()
+                write_usage_report(_usage_json, _usage_report)
+                print(f"   json_out: {_usage_json}")
+            sys.exit(0)
+        elif args.command == "usage-reconcile":
+            from src.usage_ledger import (
+                reconcile_usage_ledger,
+                write_usage_reconciliation,
+            )
+            _usage_root = Path(__file__).resolve().parent.parent
+            _usage_ledger_path = (
+                Path(args.usage_ledger).expanduser() if args.usage_ledger else None
+            )
+            _usage_rec = reconcile_usage_ledger(
+                root=_usage_root,
+                ledger_path=_usage_ledger_path,
+                require_critic=bool(args.require_critic),
+                chapter_id=args.usage_chapter,
+                chunk_id=args.usage_chunk,
+                run_id=args.usage_run_id,
+            )
+            print(
+                f"🧾 usage-reconcile: ok={_usage_rec.get('ok')} "
+                f"provider_calls={_usage_rec.get('provider_usage_calls', 0)} "
+                f"critic_covered={_usage_rec.get('critic_covered', 0)}/"
+                f"{_usage_rec.get('critic_reports', 0)} "
+                f"warnings={_usage_rec.get('warning_count', 0)}"
+            )
+            for _usage_failure in (_usage_rec.get("failures") or [])[:12]:
+                print(f"   ❌ {_usage_failure}", file=sys.stderr)
+            for _usage_warning in (_usage_rec.get("warnings") or [])[:8]:
+                print(f"   ⚠️ {_usage_warning}", file=sys.stderr)
+            if args.usage_json_out:
+                _usage_json = Path(args.usage_json_out).expanduser()
+                write_usage_reconciliation(_usage_json, _usage_rec)
+                print(f"   json_out: {_usage_json}")
+            sys.exit(0 if _usage_rec.get("ok") else 1)
         elif args.command == "gate":
             from src.pipeline import run_final_gate
             _gate_res = run_final_gate()
@@ -13814,6 +14214,7 @@ def main():
             pass
 
 
+
 # Section 11 — 输入格式适配器 (EpubSplitter / TextSplitter / MdSplitter)
 # ────────────────────────────────────────────────────────────────────
 
@@ -13854,16 +14255,20 @@ def _splitter_log_info(msg: str):
     print(f"[INFO] {msg}", file=sys.stderr)
 
 
+
 def _splitter_log_ok(msg: str):
     print(f"[OK] {msg}", file=sys.stderr)
+
 
 
 def _splitter_log_warn(msg: str):
     print(f"[WARN] {msg}", file=sys.stderr)
 
 
+
 def _splitter_log_err(msg: str):
     print(f"[ERR] {msg}", file=sys.stderr)
+
 
 
 def _normalize_chapter_title(title: str) -> str:
@@ -13885,6 +14290,7 @@ def _normalize_chapter_title(title: str) -> str:
     return fixed
 
 
+
 def _normalize_scores(scores: Optional[dict]) -> dict:
     """归一化 Critic 评分维度名，剔除脏维度名对 Judge 阈值逻辑的污染。
 
@@ -13903,9 +14309,11 @@ def _normalize_scores(scores: Optional[dict]) -> dict:
     return normalized
 
 
+
 def _epub_clean_html_text(html_content: str) -> str:
     """_epub_clean_html_text_ex 的纯文本包装（不收集韵文块，兼容旧调用）。"""
     return _epub_clean_html_text_ex(html_content)
+
 
 
 def _strip_epub_front_matter(text: str) -> str:
@@ -13952,6 +14360,7 @@ def _strip_epub_front_matter(text: str) -> str:
             break
 
     return '\n\n'.join(blocks).strip()
+
 
 
 def _epub_split_large_doc_by_toc(html_content: str, toc_entries: list, chapter_idx_start: int,
@@ -14040,6 +14449,7 @@ def _epub_split_large_doc_by_toc(html_content: str, toc_entries: list, chapter_i
         chapters.append((ch_id, f"# {_normalize_chapter_title(title)}\n\n{text}"))
 
     return chapters
+
 
 
 def _epub_extract_chapters(book, sources_out: Optional[dict] = None,
@@ -14133,6 +14543,7 @@ def _epub_extract_chapters(book, sources_out: Optional[dict] = None,
     return chapters
 
 
+
 def _text_detect_chapter_title(line: str) -> bool:
     """判断一行是否为章节标题"""
     if len(line) > 80:
@@ -14141,6 +14552,7 @@ def _text_detect_chapter_title(line: str) -> bool:
         if pat.match(line):
             return True
     return False
+
 
 
 class EpubSplitter:
@@ -14653,6 +15065,7 @@ def _load_glossary(db_path: str) -> dict:
     return entities
 
 
+
 def _load_decisions(db_path: str) -> dict:
     """从 decision_db 加载术语/典故决策"""
     db = sqlite3.connect(db_path)
@@ -14667,6 +15080,7 @@ def _load_decisions(db_path: str) -> dict:
         print(f"  ⚠️ 读取 decision_db 失败: {e}", file=sys.stderr)
     db.close()
     return decisions
+
 
 
 def _scan_finals(output_dir: str, flat: bool = False) -> list:
@@ -14725,9 +15139,11 @@ def _scan_finals(output_dir: str, flat: bool = False) -> list:
     return finals
 
 
+
 def _chunk_id_from_final(item: dict) -> str:
     name = Path(str(item.get("path") or item.get("file") or "")).name
     return name[:-len("_final.json")] if name.endswith("_final.json") else ""
+
 
 
 def _load_dirty_chunk_ids(workflow_db: Path) -> Optional[set]:
@@ -14752,10 +15168,12 @@ def _load_dirty_chunk_ids(workflow_db: Path) -> Optional[set]:
         return None
 
 
+
 def _find_slash_aliases(canonical: str) -> list:
     """'省长/地方市长' → ['省长', '地方市长']"""
     parts = [p.strip() for p in canonical.split("/")]
     return parts if len(parts) > 1 else []
+
 
 
 def _in_quote_or_note(text: str, pos: int) -> bool:
@@ -14795,6 +15213,7 @@ def _in_quote_or_note(text: str, pos: int) -> bool:
         if lp < pos < rp and text[lp + 1:rp].lstrip().startswith("原文"):
             return True
     return False
+
 
 
 def _detect_issues(finals: list, entities: dict, decisions: dict) -> list:
@@ -14869,6 +15288,7 @@ def _detect_issues(finals: list, entities: dict, decisions: dict) -> list:
     return issues
 
 
+
 def _generate_report(finals: list, issues: list, dry_run: bool) -> str:
     """生成差异报告 Markdown"""
     lines = []
@@ -14911,6 +15331,7 @@ def _generate_report(finals: list, issues: list, dry_run: bool) -> str:
     lines.append("")
 
     return "\n".join(lines)
+
 
 
 def _apply_issues(finals: list, issues: list,
@@ -14959,12 +15380,14 @@ def _apply_issues(finals: list, issues: list,
     return patched_files
 
 
+
 def _load_name_unification_cfg() -> dict:
     try:
         from src.config import config as _cfg
         return dict((getattr(_cfg, "pipeline", {}) or {}).get("name_unification", {}) or {})
     except Exception:
         return {}
+
 
 
 def _vet_name_drift_candidates(candidates: dict, cfg: dict, cache_path: Path) -> dict:
@@ -15068,6 +15491,7 @@ def _vet_name_drift_candidates(candidates: dict, cfg: dict, cache_path: Path) ->
     except Exception:
         pass
     return approved
+
 
 
 def _apply_name_unification_pass(
@@ -15292,6 +15716,7 @@ def _apply_name_unification_pass(
     return out
 
 
+
 def run_consistency_check(dry_run: bool = True, check_only: bool = False,
                           db_path: str = "", output_dir: str = "") -> int:
     """
@@ -15368,6 +15793,7 @@ def run_consistency_check(dry_run: bool = True, check_only: bool = False,
 
     print("\n🏁 完成")
     return len(issues)
+
 
 
 def run_consistency_check_for_chapter(
@@ -15458,6 +15884,7 @@ def run_consistency_check_for_chapter(
         print(f"    ⚠️ [NameUnify] 名称统一异常（不影响主流程）: {e}")
 
     return len(issues)
+
 
 
 
@@ -16245,6 +16672,7 @@ def decision_alias_belongs_to_owner(alias, owner_canonical: str,
     )
 
 
+@lru_cache(maxsize=4096)
 def canonical_identity_tokens(name) -> frozenset:
     """Round 144: 去掉中文头衔/泛指修饰后的身份 token。
 
@@ -17575,10 +18003,9 @@ def apply_entity_presence_override(
     overrides: List[Dict[str, Any]] = []
     # key 回放必须与 build_per_entity_questions 完全同序（同样的 skip 条件 +
     # _sanitize_key 调用顺序），否则多实体 key 冲突（_2/_3 后缀）会错位。
-    used_keys: set = set()
-    for source_name, info in entity_registry_full.items():
-        if not source_name:
-            continue
+    key_map = build_entity_question_key_map(entity_registry_full)
+    for source_name, qid in key_map.items():
+        info = entity_registry_full.get(source_name)
         if isinstance(info, dict):
             canonical = info.get("canonical", "") or ""
             variants = info.get("variants", []) or []
@@ -17587,7 +18014,6 @@ def apply_entity_presence_override(
             variants = []
         if not canonical:
             continue
-        qid = _sanitize_key(source_name, used_keys)
         ans = answers.get(qid)
         if ans is None or not hasattr(ans, "noul"):
             continue
@@ -17674,6 +18100,82 @@ def entity_present_in_text(
         if base[-threshold:] in lit_text:
             return base[-threshold:]
     return None
+
+
+def build_entity_question_key_map(
+    entity_registry_full: Dict[str, Dict[str, Any]],
+) -> Dict[str, str]:
+    """为完整实体表一次性分配稳定 qid。
+
+    Round 162: hybrid 路径只向 LLM 提交「本地未命中」的子集。若子集重新
+    从零执行 ``_sanitize_key``，发生净化名碰撞时后缀会与完整表的
+    ``flagged_entity_labels`` 映射错位。先在完整表上分配 key，再按子集
+    过滤，可保证 qid 与既有聚合/拒因映射完全一致。
+    """
+    key_map: Dict[str, str] = {}
+    used_keys: set = set()
+    for source_name, info in (entity_registry_full or {}).items():
+        if not source_name:
+            continue
+        if isinstance(info, dict):
+            canonical = info.get("canonical", "") or ""
+        else:
+            canonical = str(info or "")
+        if not canonical:
+            continue
+        key_map[source_name] = _sanitize_key(source_name, used_keys)
+    return key_map
+
+
+def triage_entity_presence(
+    entity_registry_full: Optional[Dict[str, Dict[str, Any]]],
+    lit_text: str,
+) -> Tuple[Dict[str, Any], Dict[str, Dict[str, Any]], Dict[str, int]]:
+    """把实体分为「本地已确认出现」与「需要 LLM 复核的未命中」。
+
+    Round 162: per-entity question 的 criteria 本来就是确定性子串判断。
+    历史 953 个 chunk 中绝大多数实体已在润色稿出现，却仍逐条询问
+    System One，造成 70% 左右的问题数浪费。hybrid 模式先用
+    :func:`entity_present_in_text` 放行已出现实体；只有未命中的少数实体
+    继续进入 LLM，从而保留「缺失是否可接受」的语义复核能力。
+
+    已出现实体的答案与旧路径 Round 110 护栏最终值完全一致
+    （``noul=1.0`` / ``confidence=1.0``），因此不会降低既有判定质量。
+
+    Returns:
+        (local_answers, absent_registry, stats)
+        local_answers: 已出现实体的 ``qid -> NoulAnswer(1.0)``
+        absent_registry: 未命中实体，格式与 build_per_entity_questions 一致
+        stats: total/present/absent 计数
+    """
+    local_answers: Dict[str, NoulAnswer] = {}
+    absent_registry: Dict[str, Dict[str, Any]] = {}
+    stats = {"total": 0, "present": 0, "absent": 0}
+    if not entity_registry_full:
+        return local_answers, absent_registry, stats
+
+    for source_name, qid in build_entity_question_key_map(entity_registry_full).items():
+        info = entity_registry_full.get(source_name)
+        if isinstance(info, dict):
+            canonical = info.get("canonical", "") or ""
+            variants = info.get("variants", []) or []
+        else:
+            canonical = str(info or "")
+            variants = []
+        if not canonical:
+            continue
+        stats["total"] += 1
+        matched = entity_present_in_text(canonical, variants, lit_text)
+        if matched:
+            stats["present"] += 1
+            local_answers[qid] = NoulAnswer(noul=1.0, confidence=1.0)
+        else:
+            stats["absent"] += 1
+            absent_registry[source_name] = {
+                "canonical": canonical,
+                "variants": list(variants) if variants else [],
+            }
+    return local_answers, absent_registry, stats
 
 
 DEFAULT_SOURCE_PROFILES: Dict[str, Dict[str, Any]] = {
@@ -18310,6 +18812,8 @@ def run_final_gate(
        manifest，其 final 哈希必须与当前文件一致
     ⑫ 全书交付链接：build manifest 的章序、DB chunk、final/merged 哈希、
        运行日志封存证据均可从当前磁盘复算一致
+    ⑬ pending_backtrack 不变量：不存在未解释的 outstanding/blocked/orphan；
+       covered/satisfied 也必须由受控路径消费
     任一为红 → ok=False（translate_book.sh 以非零退出中止 / ⛔）。
     """
     root = Path(project_root) if project_root else Path(__file__).resolve().parent.parent
@@ -18529,12 +19033,22 @@ def run_final_gate(
     _critic_evidence = {"exact": 0, "repaired": 0, "unbound": 0,
                         "stale": 0, "missing_final": 0}
     _stale_evidence = []
+    _missing_final_evidence = []
+    _evidence_errors = []
     _calibrated_n = 0
     _multi_batch_calibrated = 0
+    _critic_evidence_error = None
     try:
-        from src.recalibrate import critic_evidence_state
-    except Exception:
-        critic_evidence_state = None
+        from src.recalibrate import critic_evidence_state as _critic_evidence_state
+    except Exception as _ce_import_exc:
+        # The generated monolith defines the same function later in its module
+        # namespace.  Repository mode should use src.recalibrate; standalone
+        # mode may use that in-module implementation.  If neither exists, the
+        # gate must fail closed rather than silently skipping byte evidence.
+        _critic_evidence_state = globals().get("critic_evidence_state")
+        if _critic_evidence_state is None:
+            _critic_evidence_error = (
+                f"{type(_ce_import_exc).__name__}: {_ce_import_exc}")
     for _ch, _cid in task_ids:
         _report_path = out_root / _ch / f"{_cid}_critic_report.json"
         _chapter_cal.setdefault(_ch, {"total": 0, "calibrated": 0})
@@ -18549,23 +19063,33 @@ def run_final_gate(
             continue
         _bp = str((_report or {}).get("_backend_path") or "unknown")
         _backend_counts[_bp] = _backend_counts.get(_bp, 0) + 1
-        if critic_evidence_state is not None:
-            _evidence = critic_evidence_state(
-                _report,
-                out_root / _ch / f"{_cid}_final.json",
-                project_root=root,
-            )
-            _status = str(_evidence.get("status") or "unbound")
-            _critic_evidence[_status] = _critic_evidence.get(_status, 0) + 1
-            if _status == "stale":
-                _stale_evidence.append({
+        if _critic_evidence_state is not None:
+            try:
+                _evidence = _critic_evidence_state(
+                    _report,
+                    out_root / _ch / f"{_cid}_final.json",
+                    project_root=root,
+                )
+                _status = str((_evidence or {}).get("status") or "unbound")
+            except Exception as _ce_call_exc:
+                _evidence_errors.append({
                     "chapter": _ch,
                     "chunk_id": _cid,
-                    "field": _evidence.get("field"),
-                    "audited_sha256": _evidence.get("audited_sha256"),
-                    "current_sha256": _evidence.get("current_sha256"),
-                    "reason": _evidence.get("reason"),
+                    "error": f"{type(_ce_call_exc).__name__}: {_ce_call_exc}",
                 })
+            else:
+                _critic_evidence[_status] = _critic_evidence.get(_status, 0) + 1
+                if _status == "stale":
+                    _stale_evidence.append({
+                        "chapter": _ch,
+                        "chunk_id": _cid,
+                        "field": (_evidence or {}).get("field"),
+                        "audited_sha256": (_evidence or {}).get("audited_sha256"),
+                        "current_sha256": (_evidence or {}).get("current_sha256"),
+                        "reason": (_evidence or {}).get("reason"),
+                    })
+                elif _status == "missing_final":
+                    _missing_final_evidence.append(f"{_ch}/{_cid}")
         if _bp in _cal_sources:
             _calibrated_n += 1
             _chapter_cal[_ch]["calibrated"] += 1
@@ -18579,6 +19103,8 @@ def run_final_gate(
     stats["backend_paths"] = _backend_counts
     stats["critic_evidence"] = _critic_evidence
     stats["stale_critic_evidence"] = _stale_evidence
+    stats["missing_final_critic_evidence"] = _missing_final_evidence
+    stats["critic_evidence_errors"] = _evidence_errors
     stats["multi_batch_calibrated"] = _multi_batch_calibrated
     stats["calibrated_ratio"] = (
         _calibrated_n / len(task_ids) if task_ids else None)
@@ -18586,7 +19112,14 @@ def run_final_gate(
         ch: (v["calibrated"] / v["total"] if v["total"] else 0.0)
         for ch, v in sorted(_chapter_cal.items())
     }
-    if _min_cal > 0 and task_ids:
+    if task_ids:
+        # These are byte-level evidence invariants, not calibration policy.
+        # They must remain active even when min_calibrated_ratio=0 or the ratio
+        # threshold is explicitly waived.
+        if _critic_evidence_error:
+            failures.append(
+                "⑧ critic 证据核验不可用（无法导入 src.recalibrate.critic_evidence_state，"
+                f"且单体命名空间无等价实现）: {_critic_evidence_error}")
         if _missing_reports:
             failures.append(
                 f"⑧ 校准审计缺少 critic_report {len(_missing_reports)} 个: {_missing_reports[:5]}")
@@ -18598,6 +19131,27 @@ def run_final_gate(
             failures.append(
                 f"⑧ critic 证据与当前 final 不符 {len(_stale_evidence)} 个: "
                 f"{_ids}")
+        if _missing_final_evidence:
+            failures.append(
+                f"⑧ critic 证据无法绑定 final {len(_missing_final_evidence)} 个: "
+                f"{_missing_final_evidence[:8]}")
+        if _evidence_errors:
+            _ids = [
+                f"{x['chapter']}/{x['chunk_id']}={x['error']}"
+                for x in _evidence_errors[:5]
+            ]
+            failures.append(
+                f"⑧ critic 证据核验异常 {len(_evidence_errors)} 个: {_ids}")
+        if _critic_evidence.get("unbound"):
+            warnings.append(
+                f"⑧ {_critic_evidence['unbound']} 个 legacy critic_report 未记录 audited final 哈希；"
+                "backend 来源可审计，但不能作为当前 final 的逐字节证据")
+        if _multi_batch_calibrated:
+            warnings.append(
+                f"⑧ 多批 System One 裁决 {_multi_batch_calibrated} 个：跨批概率尺度尚未做整批/拆批 A/B，"
+                "当前按同一校准来源处理")
+
+    if _min_cal > 0 and task_ids:
         _ratio = float(stats["calibrated_ratio"] or 0.0)
         if _ratio < _min_cal:
             _msg = (f"⑧ 校准裁决占比 {_ratio:.1%} < {_min_cal:.1%} "
@@ -18614,14 +19168,6 @@ def run_final_gate(
             failures.append(
                 "⑧ 章节校准占比不足: " + ", ".join(
                     f"{ch}={ratio:.1%}" for ch, ratio in _bad_chapters[:5]))
-        if _multi_batch_calibrated:
-            warnings.append(
-                f"⑧ 多批 System One 裁决 {_multi_batch_calibrated} 个：跨批概率尺度尚未做整批/拆批 A/B，"
-                "当前按同一校准来源处理")
-        if _critic_evidence.get("unbound"):
-            warnings.append(
-                f"⑧ {_critic_evidence['unbound']} 个 legacy critic_report 未记录 audited final 哈希；"
-                "backend 来源可审计，但不能作为当前 final 的逐字节证据")
 
     # ⑨ fallback 产物是硬失败：状态机 COMPLETED 或章节退出码都不能洗白降级稿。
     _final_status = collect_final_status(root, out_root)
@@ -18726,6 +19272,7 @@ def run_final_gate(
         from src.book_linker import audit_book_links
         _manifest_path = out_root / "build_manifest.json"
         _required = False
+        _book_link_cfg_error = None
         _cfg_path = root / "config.yaml"
         if _cfg_path.exists():
             try:
@@ -18734,10 +19281,16 @@ def run_final_gate(
                     _cfg_path.read_text(encoding="utf-8")) or {}
                 _required = bool(((_gate_cfg.get("gate") or {}).get(
                     "book_link_required")))
-            except Exception:
-                _required = False
+            except Exception as _cfg_exc:
+                _book_link_cfg_error = f"{type(_cfg_exc).__name__}: {_cfg_exc}"
+                failures.append(
+                    "⑫ config.yaml 存在但 book_link_required 解析失败: "
+                    f"{_book_link_cfg_error}")
         if not _manifest_path.exists():
-            stats["book_link"] = {"status": "missing", "required": _required}
+            stats["book_link"] = {
+                "status": "missing", "required": _required,
+                "config_error": _book_link_cfg_error,
+            }
             if _required:
                 failures.append(
                     "⑫ 缺少 output/build_manifest.json（交付链接证据缺失）")
@@ -18754,6 +19307,8 @@ def run_final_gate(
                 "passed": len(_bla.get("passed") or []),
                 "warnings": len(_bla.get("warnings") or []),
                 "failed": len(_bla.get("failed") or []),
+                "required": _required,
+                "config_error": _book_link_cfg_error,
             }
             if _bla.get("failed"):
                 failures.append(
@@ -18896,6 +19451,7 @@ _INSTANCE_GUARD_FD: Optional[int] = None
 
 
 _MUTATING_COMMANDS = {"pipeline", "init", "split", "style-profile", "story-graph",
+                      "golden", "golden-gate",
                       "consolidate", "finalize", "notes-normalize", "requeue",
                       "rescue", "qa-report", "recalibrate-critic", "proofread",
                       "book-repair", "book-link-audit", "name-authority-align",
@@ -21863,6 +22419,644 @@ __all__ = [
 ]
 
 
+USAGE_LEDGER_SCHEMA_VERSION = 1
+USAGE_LEDGER_PATH_ENV = "SAGATRANS_USAGE_LEDGER_PATH"
+USAGE_LEDGER_DISABLE_ENV = "SAGATRANS_USAGE_LEDGER"
+USAGE_LEDGER_STRICT_ENV = "SAGATRANS_USAGE_LEDGER_STRICT"
+USAGE_LEDGER_ALLOW_DETACHED_ENV = "SAGATRANS_USAGE_LEDGER_ALLOW_DETACHED"
+DEFAULT_USAGE_LEDGER_REL = Path("output") / "ledger" / "llm_calls.jsonl"
+
+_usage_context_local = threading.local()
+_usage_uid_lock = threading.Lock()
+_usage_uid_counter = 0
+_USAGE_SCOPE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+
+
+def _usage_project_root() -> Path:
+    try:
+        return Path(__file__).resolve().parent.parent
+    except (NameError, OSError):
+        return Path.cwd()
+
+
+def _usage_now_iso() -> str:
+    return datetime.now().astimezone().isoformat(timespec="milliseconds")
+
+
+def _usage_logger():
+    """Return the active TaskLogger without requiring it at import time."""
+    try:
+        return get_active_logger()  # type: ignore[name-defined]
+    except Exception:
+        pass
+    try:
+        from src.task_logging import get_active_logger as _get_logger
+        return _get_logger()
+    except Exception:
+        return None
+
+
+def _usage_env_truthy(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return str(raw).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _usage_is_pytest_process() -> bool:
+    """Return True while a pytest test is executing in this process tree."""
+    return bool(str(os.environ.get("PYTEST_CURRENT_TEST") or "").strip())
+
+
+def usage_ledger_path(root: Optional[Path] = None) -> Path:
+    """Resolve the ledger path, preferring the explicit environment override."""
+    override = str(os.environ.get(USAGE_LEDGER_PATH_ENV) or "").strip()
+    if override:
+        path = Path(override).expanduser()
+        return path if path.is_absolute() else (Path(root or _usage_project_root()) / path)
+    logger = _usage_logger()
+    base = Path(root) if root is not None else (
+        Path(getattr(logger, "root", _usage_project_root())) if logger is not None
+        else _usage_project_root()
+    )
+    return base / DEFAULT_USAGE_LEDGER_REL
+
+
+def _usage_new_uid(prefix: str = "call") -> str:
+    global _usage_uid_counter
+    with _usage_uid_lock:
+        _usage_uid_counter += 1
+        counter = _usage_uid_counter
+    return f"{prefix}-{os.getpid()}-{time.time_ns()}-{counter:06d}"
+
+
+def new_logical_call_id(prefix: str = "logical") -> str:
+    """Create an id shared by retries/batches stemming from one logical call."""
+    return _usage_new_uid(prefix)
+
+
+class _UsageScope:
+    def __init__(self, fields: Dict[str, Any]):
+        self._fields = dict(fields or {})
+        self._previous: Optional[Dict[str, Any]] = None
+
+    def __enter__(self):
+        self._previous = dict(getattr(_usage_context_local, "context", {}) or {})
+        merged = dict(self._previous)
+        for key, value in self._fields.items():
+            if value is not None:
+                merged[str(key)] = value
+        _usage_context_local.context = merged
+        return merged
+
+    def __exit__(self, exc_type, exc, tb):
+        _usage_context_local.context = dict(self._previous or {})
+        return False
+
+
+def usage_scope(**fields: Any) -> _UsageScope:
+    """Set/merge per-call ledger fields for the enclosed model calls."""
+    return _UsageScope(fields)
+
+
+def current_usage_context() -> Dict[str, Any]:
+    return dict(getattr(_usage_context_local, "context", {}) or {})
+
+
+def _usage_digest_text(text: Any) -> Tuple[Optional[str], Optional[int]]:
+    if text is None:
+        return None, None
+    if not isinstance(text, str):
+        text = str(text)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest(), len(text)
+
+
+def _usage_optional_int(value: Any) -> Optional[int]:
+    if value is None or value == "":
+        return None
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def _usage_parse_ts(value: Any) -> Optional[datetime]:
+    """Parse an ISO timestamp; date-only filters are handled by the caller."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.astimezone()
+    return parsed
+
+
+def _usage_append(record: Dict[str, Any], path: Path) -> bool:
+    line = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
+    strict = _usage_env_truthy(USAGE_LEDGER_STRICT_ENV)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        import fcntl
+        with open(path, "a", encoding="utf-8") as handle:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                handle.write(line + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        return True
+    except Exception as exc:
+        message = f"⚠️ [UsageLedger] 写入失败 {path}: {exc}"
+        if strict:
+            raise RuntimeError(message) from exc
+        print(message, file=sys.stderr)
+        return False
+
+
+def record_llm_call(
+    *,
+    backend: str,
+    provider: str = "",
+    model: str = "",
+    role: str = "",
+    input_tokens: Any = None,
+    output_tokens: Any = None,
+    total_tokens: Any = None,
+    token_source: str = "",
+    status: str = "ok",
+    http_status: Any = None,
+    latency_ms: Any = None,
+    prompt: Any = None,
+    response: Any = None,
+    effort: Any = None,
+    max_tokens: Any = None,
+    temperature: Any = None,
+    logical_call_id: str = "",
+    batch_index: Any = None,
+    batch_count: Any = None,
+    transport_attempt: Any = 0,
+    question_count: Any = None,
+    cached_input_tokens: Any = None,
+    reasoning_tokens: Any = None,
+    extra: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Append one billable-call record.
+
+    Detached calls (unit tests, ad-hoc scripts) are ignored unless an explicit
+    ledger path or ``SAGATRANS_USAGE_LEDGER_ALLOW_DETACHED=1`` is supplied.
+    This prevents the test suite from polluting the production ledger.
+    """
+    if not _usage_env_truthy(USAGE_LEDGER_DISABLE_ENV, default=True):
+        return None
+
+    logger = _usage_logger()
+    explicit_path = bool(str(os.environ.get(USAGE_LEDGER_PATH_ENV) or "").strip())
+    allow_detached = _usage_env_truthy(USAGE_LEDGER_ALLOW_DETACHED_ENV)
+    if _usage_is_pytest_process() and not explicit_path:
+        return None
+    if logger is None and not explicit_path and not allow_detached:
+        return None
+
+    prompt_sha, prompt_chars = _usage_digest_text(prompt)
+    response_sha, response_chars = _usage_digest_text(response)
+    in_tok = _usage_optional_int(input_tokens)
+    out_tok = _usage_optional_int(output_tokens)
+    tot_tok = _usage_optional_int(total_tokens)
+    if tot_tok is None and in_tok is not None and out_tok is not None:
+        tot_tok = in_tok + out_tok
+    if not token_source:
+        token_source = "provider_usage" if in_tok is not None and out_tok is not None else "unavailable"
+
+    ctx = current_usage_context()
+    run_id = str(
+        ctx.get("run_id")
+        or getattr(logger, "run_id", "")
+        or os.environ.get("SAGATRANS_RUN_ID")
+        or f"detached-{time.strftime('%Y%m%dT%H%M%S')}-{os.getpid()}"
+    )
+    command = str(ctx.get("command") or getattr(logger, "command", "") or "unknown")
+    call_uid = _usage_new_uid("llm")
+    logical_id = str(logical_call_id or ctx.get("logical_call_id") or call_uid)
+
+    record: Dict[str, Any] = {
+        "schema_version": USAGE_LEDGER_SCHEMA_VERSION,
+        "call_uid": call_uid,
+        "ts": _usage_now_iso(),
+        "run_id": run_id,
+        "command": command,
+        "pid": os.getpid(),
+        "chapter_id": str(ctx.get("chapter_id") or ""),
+        "chunk_id": str(ctx.get("chunk_id") or ""),
+        "stage": str(ctx.get("stage") or ""),
+        "task_type": str(ctx.get("task_type") or ""),
+        "logical_call_id": logical_id,
+        "batch_index": _usage_optional_int(batch_index),
+        "batch_count": _usage_optional_int(batch_count),
+        "transport_attempt": _usage_optional_int(transport_attempt),
+        "scheduler_retry": _usage_optional_int(ctx.get("scheduler_retry")),
+        "quality_retry": _usage_optional_int(ctx.get("quality_retry")),
+        "backtrack_round": _usage_optional_int(ctx.get("backtrack_round")),
+        "rescue_attempt": _usage_optional_int(ctx.get("rescue_attempt")),
+        "backend": str(backend or ""),
+        "provider": str(provider or ""),
+        "model": str(model or ""),
+        "role": str(role or ctx.get("role") or ""),
+        "effort": str(effort) if effort is not None else None,
+        "max_tokens": _usage_optional_int(max_tokens),
+        "temperature": float(temperature) if isinstance(temperature, (int, float)) else None,
+        "input_tokens": in_tok,
+        "output_tokens": out_tok,
+        "total_tokens": tot_tok,
+        "cached_input_tokens": _usage_optional_int(cached_input_tokens),
+        "reasoning_tokens": _usage_optional_int(reasoning_tokens),
+        "token_source": token_source,
+        "status": str(status or ""),
+        "http_status": _usage_optional_int(http_status),
+        "latency_ms": _usage_optional_int(latency_ms),
+        "question_count": _usage_optional_int(question_count),
+        "prompt_sha256": prompt_sha,
+        "prompt_chars": prompt_chars,
+        "response_sha256": response_sha,
+        "response_chars": response_chars,
+    }
+    if extra:
+        for key, value in extra.items():
+            record.setdefault(str(key), value)
+    _usage_append(record, usage_ledger_path())
+    return record
+
+
+def read_usage_ledger(
+    path: Optional[Path] = None,
+    *,
+    since: str = "",
+    until: str = "",
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    ledger_path = Path(path) if path is not None else usage_ledger_path()
+    records: List[Dict[str, Any]] = []
+    seen = set()
+    stats = {
+        "ledger_path": str(ledger_path),
+        "lines": 0,
+        "malformed": 0,
+        "duplicates": 0,
+        "invalid_schema": 0,
+    }
+    since_s = str(since or "").strip()
+    until_s = str(until or "").strip()
+    if len(since_s) == 10:
+        since_s += "T00:00:00"
+    if len(until_s) == 10:
+        until_s += "T23:59:59.999999"
+    since_dt = _usage_parse_ts(since_s) if since_s else None
+    until_dt = _usage_parse_ts(until_s) if until_s else None
+    try:
+        handle = open(ledger_path, "r", encoding="utf-8")
+    except OSError:
+        return records, stats
+    with handle:
+        try:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_SH)
+        except (ImportError, OSError):
+            pass
+        for raw in handle:
+            stats["lines"] += 1
+            try:
+                record = json.loads(raw)
+            except json.JSONDecodeError:
+                stats["malformed"] += 1
+                continue
+            if not isinstance(record, dict):
+                stats["malformed"] += 1
+                continue
+            if record.get("schema_version") != USAGE_LEDGER_SCHEMA_VERSION:
+                stats["invalid_schema"] += 1
+                continue
+            call_uid = str(record.get("call_uid") or "")
+            if not call_uid:
+                stats["malformed"] += 1
+                continue
+            if call_uid in seen:
+                stats["duplicates"] += 1
+                continue
+            if since_dt is not None or until_dt is not None:
+                ts_dt = _usage_parse_ts(record.get("ts"))
+                if ts_dt is None:
+                    stats["malformed"] += 1
+                    continue
+                if since_dt is not None and ts_dt < since_dt:
+                    continue
+                if until_dt is not None and ts_dt > until_dt:
+                    continue
+            seen.add(call_uid)
+            records.append(record)
+    return records, stats
+
+
+def _usage_matches_filters(record: Dict[str, Any], *, run_id: str = "",
+                           chapter_id: str = "", chunk_id: str = "",
+                           model: str = "", stage: str = "") -> bool:
+    for field, expected in (
+        ("run_id", run_id), ("chapter_id", chapter_id), ("chunk_id", chunk_id),
+        ("model", model), ("stage", stage),
+    ):
+        if expected and str(record.get(field) or "") != expected:
+            return False
+    return True
+
+
+def _usage_token_bucket(rows: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
+    rows = list(rows)
+    exact = 0
+    estimated = 0
+    unavailable = 0
+    inp = 0
+    out = 0
+    total = 0
+    for row in rows:
+        source = str(row.get("token_source") or "unavailable")
+        if source == "provider_usage":
+            exact += 1
+        elif source in {"mock_estimate", "estimated"}:
+            estimated += 1
+        else:
+            unavailable += 1
+        inp += int(row.get("input_tokens") or 0)
+        out += int(row.get("output_tokens") or 0)
+        total += int(row.get("total_tokens") or 0)
+    return {
+        "calls": len(rows),
+        "exact_calls": exact,
+        "estimated_calls": estimated,
+        "unavailable_calls": unavailable,
+        "input_tokens": inp,
+        "output_tokens": out,
+        "total_tokens": total,
+    }
+
+
+def build_usage_report(
+    *,
+    root: Optional[Path] = None,
+    ledger_path: Optional[Path] = None,
+    since: str = "",
+    until: str = "",
+    run_id: str = "",
+    chapter_id: str = "",
+    chunk_id: str = "",
+    model: str = "",
+    stage: str = "",
+    group_by: str = "stage",
+) -> Dict[str, Any]:
+    path = Path(ledger_path) if ledger_path is not None else usage_ledger_path(root)
+    records, stats = read_usage_ledger(path, since=since, until=until)
+    records = [
+        row for row in records
+        if _usage_matches_filters(
+            row, run_id=run_id, chapter_id=chapter_id, chunk_id=chunk_id,
+            model=model, stage=stage,
+        )
+    ]
+    allowed = {"stage", "model", "provider", "backend", "chapter_id", "chunk_id",
+               "run_id", "task_type", "role", "status"}
+    group_key = group_by if group_by in allowed else "stage"
+    grouped: Dict[str, List[Dict[str, Any]]] = {}
+    for row in records:
+        if group_key == "model":
+            key = f"{row.get('provider') or '?'}/{row.get('model') or '?'}"
+        else:
+            key = str(row.get(group_key) or "UNKNOWN")
+        grouped.setdefault(key, []).append(row)
+    groups = {
+        key: _usage_token_bucket(rows)
+        for key, rows in sorted(grouped.items(), key=lambda kv: (-sum(int(r.get("total_tokens") or 0) for r in kv[1]), kv[0]))
+    }
+    return {
+        "schema_version": USAGE_LEDGER_SCHEMA_VERSION,
+        "generated_at": _usage_now_iso(),
+        "ledger_path": str(path),
+        "filters": {
+            "since": since, "until": until, "run_id": run_id,
+            "chapter_id": chapter_id, "chunk_id": chunk_id,
+            "model": model, "stage": stage, "group_by": group_key,
+        },
+        "ledger_stats": stats,
+        "totals": _usage_token_bucket(records),
+        "groups": groups,
+        "by_stage": {
+            key: _usage_token_bucket(rows)
+            for key, rows in sorted(
+                ((k, [r for r in records if str(r.get("stage") or "UNKNOWN") == k])
+                 for k in {str(r.get("stage") or "UNKNOWN") for r in records}),
+                key=lambda kv: kv[0],
+            )
+        },
+        "by_token_source": {
+            key: sum(1 for r in records if str(r.get("token_source") or "unavailable") == key)
+            for key in sorted({str(r.get("token_source") or "unavailable") for r in records})
+        },
+    }
+
+
+def format_usage_report(report: Dict[str, Any]) -> str:
+    totals = report.get("totals") or {}
+    stats = report.get("ledger_stats") or {}
+    lines = [
+        "# SagaTrans LLM Usage Ledger",
+        "",
+        f"- ledger: {report.get('ledger_path')}",
+        f"- lines: {stats.get('lines', 0)}; malformed: {stats.get('malformed', 0)}; "
+        f"duplicates: {stats.get('duplicates', 0)}; invalid_schema: {stats.get('invalid_schema', 0)}",
+        f"- calls: {totals.get('calls', 0)}; exact: {totals.get('exact_calls', 0)}; "
+        f"estimated: {totals.get('estimated_calls', 0)}; unavailable: {totals.get('unavailable_calls', 0)}",
+        f"- tokens: input={totals.get('input_tokens', 0):,} "
+        f"output={totals.get('output_tokens', 0):,} total={totals.get('total_tokens', 0):,}",
+        "",
+        f"## By {(report.get('filters') or {}).get('group_by', 'stage')}",
+        "",
+        "| group | calls | exact | input | output | total |",
+        "|---|---:|---:|---:|---:|---:|",
+    ]
+    for key, bucket in (report.get("groups") or {}).items():
+        lines.append(
+            f"| {key} | {bucket.get('calls', 0)} | {bucket.get('exact_calls', 0)} | "
+            f"{bucket.get('input_tokens', 0):,} | {bucket.get('output_tokens', 0):,} | "
+            f"{bucket.get('total_tokens', 0):,} |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def reconcile_usage_ledger(
+    *,
+    root: Optional[Path] = None,
+    ledger_path: Optional[Path] = None,
+    require_critic: bool = False,
+    chapter_id: str = "",
+    chunk_id: str = "",
+    run_id: str = "",
+) -> Dict[str, Any]:
+    root = Path(root) if root is not None else _usage_project_root()
+    path = Path(ledger_path) if ledger_path is not None else usage_ledger_path(root)
+    chapter_id = str(chapter_id or "").strip()
+    chunk_id = str(chunk_id or "").strip()
+    run_id = str(run_id or "").strip()
+    for name, value in (("chapter_id", chapter_id), ("chunk_id", chunk_id),
+                        ("run_id", run_id)):
+        if value and not _USAGE_SCOPE_ID_RE.fullmatch(value):
+            raise ValueError(f"非法 {name}: {value!r}")
+    records, stats = read_usage_ledger(path)
+    records = [
+        row for row in records
+        if _usage_matches_filters(
+            row, run_id=run_id, chapter_id=chapter_id, chunk_id=chunk_id,
+        )
+    ]
+    failures: List[str] = []
+    warnings: List[str] = []
+    if stats.get("malformed"):
+        failures.append(f"ledger 有 {stats['malformed']} 条 malformed 行")
+    if stats.get("duplicates"):
+        failures.append(f"ledger 有 {stats['duplicates']} 个重复 call_uid")
+    if stats.get("invalid_schema"):
+        failures.append(f"ledger 有 {stats['invalid_schema']} 条 schema_version 不匹配记录")
+
+    provider_rows = [r for r in records if str(r.get("token_source") or "") == "provider_usage"]
+    missing_usage = [
+        r for r in records
+        if str(r.get("status") or "") == "ok"
+        and str(r.get("token_source") or "") not in {"provider_usage", "mock_estimate", "estimated"}
+    ]
+    if missing_usage:
+        failures.append(f"成功调用中有 {len(missing_usage)} 条缺少 provider usage")
+
+    by_chunk: Dict[str, List[Dict[str, Any]]] = {}
+    for row in provider_rows:
+        if str(row.get("backend") or "") != "typesafe_system_one":
+            continue
+        row_chunk_id = str(row.get("chunk_id") or "")
+        if row_chunk_id:
+            by_chunk.setdefault(row_chunk_id, []).append(row)
+
+    critic_reports = 0
+    critic_covered = 0
+    critic_mismatches: List[Dict[str, Any]] = []
+    output_root = root / "output"
+    if chapter_id:
+        report_paths = output_root / chapter_id / "**" / "*_critic_report.json"
+    else:
+        report_paths = output_root / "ch*" / "**" / "*_critic_report.json"
+    for report_path in sorted(output_root.glob(str(report_paths.relative_to(output_root)))):
+        if "repair_backups" in report_path.parts:
+            continue
+        report_chunk_id = report_path.name[: -len("_critic_report.json")]
+        if chunk_id and report_chunk_id != chunk_id:
+            continue
+        critic_reports += 1
+        try:
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            warnings.append(f"critic 报告不可读: {report_path}")
+            continue
+        rows = by_chunk.get(report_chunk_id) or []
+        if not rows:
+            warnings.append(f"{report_chunk_id}: ledger 无当前可核对的 System One 记录")
+            continue
+        diag = report.get("_backend_diagnostics") or {}
+        expected_logical_id = str(diag.get("logical_call_id") or "")
+        if not expected_logical_id:
+            warnings.append(
+                f"{report_chunk_id}: critic 报告缺少 logical_call_id，不能证明与账本同源"
+            )
+            continue
+        logical_id = expected_logical_id
+        group = [
+            r for r in rows
+            if str(r.get("logical_call_id") or "") == logical_id
+        ]
+        if not group:
+            warnings.append(
+                f"{report_chunk_id}: critic 报告标记的 logical_call_id 不在账本中"
+                f"（{logical_id or 'empty'}）"
+            )
+            continue
+        ins = sum(int(r.get("input_tokens") or 0) for r in group)
+        outs = sum(int(r.get("output_tokens") or 0) for r in group)
+        exp_in = _usage_optional_int(diag.get("input_tokens"))
+        exp_out = _usage_optional_int(diag.get("output_tokens"))
+        if exp_in is None and exp_out is None:
+            warnings.append(f"{report_chunk_id}: critic 报告缺少 _backend_diagnostics token")
+            continue
+        critic_covered += 1
+        if ((exp_in is not None and ins != exp_in)
+                or (exp_out is not None and outs != exp_out)):
+            critic_mismatches.append({
+                "chunk_id": report_chunk_id,
+                "ledger_input": ins, "report_input": exp_in,
+                "ledger_output": outs, "report_output": exp_out,
+                "logical_call_id": logical_id,
+            })
+    if critic_mismatches:
+        failures.append(f"{len(critic_mismatches)} 个 critic 报告的 token 与账本不一致")
+    if require_critic and critic_covered < critic_reports:
+        failures.append(
+            f"critic 账本覆盖率不足: {critic_covered}/{critic_reports}"
+        )
+
+    return {
+        "ok": not failures,
+        "generated_at": _usage_now_iso(),
+        "ledger_path": str(path),
+        "filters": {
+            "chapter_id": chapter_id, "chunk_id": chunk_id, "run_id": run_id,
+            "require_critic": bool(require_critic),
+        },
+        "ledger_stats": stats,
+        "provider_usage_calls": len(provider_rows),
+        "critic_reports": critic_reports,
+        "critic_covered": critic_covered,
+        "critic_mismatches": critic_mismatches[:50],
+        "failures": failures,
+        "warnings": warnings[:50],
+        "warning_count": len(warnings),
+    }
+
+
+def _usage_write_json(path: Path, payload: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def write_usage_report(path: Path, report: Dict[str, Any]) -> None:
+    _usage_write_json(Path(path), report)
+
+
+def write_usage_reconciliation(path: Path, result: Dict[str, Any]) -> None:
+    _usage_write_json(Path(path), result)
+
+
+__all__ = [
+    "USAGE_LEDGER_SCHEMA_VERSION",
+    "USAGE_LEDGER_PATH_ENV",
+    "USAGE_LEDGER_DISABLE_ENV",
+    "USAGE_LEDGER_STRICT_ENV",
+    "USAGE_LEDGER_ALLOW_DETACHED_ENV",
+    "DEFAULT_USAGE_LEDGER_REL",
+    "usage_ledger_path", "new_logical_call_id", "usage_scope",
+    "current_usage_context", "record_llm_call", "read_usage_ledger",
+    "build_usage_report", "format_usage_report", "reconcile_usage_ledger",
+    "write_usage_report", "write_usage_reconciliation",
+]
+
+
 RECOVERY_DIR = Path("output") / "recovery"
 NONTERMINAL_STATES = (
     "EXTRACTING_TERMS", "TRANSLATING_RAW", "REWRITING_LITERARY", "AUDITING", "JUDGING",
@@ -23602,7 +24796,7 @@ def load_story_graph_checked(root: Path, path: Path,
     }
 
 
-def _as_list(value: Any) -> List[Any]:
+def _artifact_as_list(value: Any) -> List[Any]:
     if value is None:
         return []
     if isinstance(value, list):
@@ -23612,7 +24806,7 @@ def _as_list(value: Any) -> List[Any]:
 
 def _gold_errors(case: Dict[str, Any], chapter_texts: Dict[str, str],
                  min_similarity: float = 0.9) -> List[str]:
-    gold = _as_list(case.get("gold") or case.get("gold_spans"))
+    gold = _artifact_as_list(case.get("gold") or case.get("gold_spans"))
     if not gold:
         if case.get("answerable") is False or case.get("negative") is True:
             return []
@@ -26379,7 +27573,7 @@ def _rel(root: Path, path: Path) -> str:
         return str(path)
 
 
-def _read_json(path: Path) -> Optional[Dict[str, Any]]:
+def _book_linker_read_json(path: Path) -> Optional[Dict[str, Any]]:
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
@@ -26433,14 +27627,14 @@ def _load_tasks(db_path: Path) -> Dict[str, Any]:
 
 
 def _json_chars(path: Path) -> int:
-    data = _read_json(path)
+    data = _book_linker_read_json(path)
     if not isinstance(data, dict):
         return 0
     return len(str(data.get("text") or ""))
 
 
 def _is_fallback(path: Path) -> bool:
-    data = _read_json(path)
+    data = _book_linker_read_json(path)
     if not isinstance(data, dict):
         return False
     meta = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
@@ -26453,7 +27647,7 @@ def _run_evidence(root: Path, run_id: Optional[str]) -> Dict[str, Any]:
     jsonl = log_dir / f"{rid}.jsonl" if rid else None
     text = log_dir / f"{rid}.log" if rid else None
     seal = log_dir / f"{rid}.sha256" if rid else None
-    sealed = _read_json(seal) if seal and seal.exists() else None
+    sealed = _book_linker_read_json(seal) if seal and seal.exists() else None
     payload = {
         "run_id": rid,
         "jsonl_path": _rel(root, jsonl) if jsonl else "",
@@ -26598,7 +27792,7 @@ def update_manifest_run_evidence(root: Path, manifest_path: Path,
     """Attach the post-run sealed log hash without touching any final hash."""
     root = Path(root)
     manifest_path = Path(manifest_path)
-    manifest = _read_json(manifest_path)
+    manifest = _book_linker_read_json(manifest_path)
     if not manifest:
         return False
     evidence = manifest.get("run_evidence") if isinstance(manifest.get("run_evidence"), dict) else {}
@@ -26643,7 +27837,7 @@ def update_manifest_merged(root: Path, manifest_path: Path, merged_path: Path,
     root = Path(root)
     manifest_path = Path(manifest_path)
     merged = Path(merged_path)
-    manifest = _read_json(manifest_path)
+    manifest = _book_linker_read_json(manifest_path)
     if not manifest:
         return {"ok": False, "error": "manifest_missing"}
     if not merged.exists():
@@ -26898,7 +28092,7 @@ def _check_run_evidence(root: Path, manifest: Dict[str, Any],
         items.append(_item("run.jsonl.events", "fail", "JSONL 事件序列无效",
                            errors=validation.get("errors") or []))
     if sealed:
-        seal = _read_json(seal_path) or {}
+        seal = _book_linker_read_json(seal_path) or {}
         actual = sha256_file(jsonl)
         actual_bytes = jsonl.stat().st_size
 
@@ -26971,7 +28165,7 @@ def audit_book_links(root: Path, manifest_path: Optional[Path] = None,
     out_dir = Path(output_dir) if output_dir else root / "output"
     dbp = Path(db_path) if db_path else root / "db" / "workflow.db"
     mp = Path(manifest_path) if manifest_path else root / DEFAULT_MANIFEST_PATH
-    manifest = _read_json(mp)
+    manifest = _book_linker_read_json(mp)
     if not manifest:
         return {
             "ok": False, "status": "failed", "manifest_path": _rel(root, mp),
@@ -27043,7 +28237,7 @@ def write_book_link_audit(result: Dict[str, Any], json_path: Optional[Path] = No
 
 
 TERMINAL_STATES = {"COMPLETED", "PERMANENTLY_FAILED"}
-NONTERMINAL_STATES = {
+PENDING_NONTERMINAL_STATES = {
     "PENDING", "EXTRACTING_TERMS", "TRANSLATING_RAW", "REWRITING_LITERARY",
     "AUDITING", "JUDGING", "DIRTY", "FAILED",
 }
@@ -27192,7 +28386,7 @@ def _name_compatible(a: str, b: str) -> bool:
     return True
 
 
-def _connect_ro(path: Path) -> sqlite3.Connection:
+def _pending_connect_ro(path: Path) -> sqlite3.Connection:
     path = Path(path)
     if not path.exists():
         raise FileNotFoundError(str(path))
@@ -27201,7 +28395,7 @@ def _connect_ro(path: Path) -> sqlite3.Connection:
     return con
 
 
-def _read_json(path: Path) -> Optional[dict]:
+def _pending_read_json(path: Path) -> Optional[dict]:
     try:
         value = json.loads(Path(path).read_text(encoding="utf-8"))
         return value if isinstance(value, dict) else None
@@ -27223,7 +28417,7 @@ def _load_term_contracts(
     cpath = Path(path) if path else Path(root) / "input" / "term_form_contracts.json"
     if not cpath.exists():
         return {}, ""
-    payload = _read_json(cpath)
+    payload = _pending_read_json(cpath)
     if not payload:
         return {}, "term_contract_artifact_unreadable"
     if int(payload.get("schema_version") or 0) != 1:
@@ -27259,13 +28453,13 @@ def _load_term_contracts(
     return out, ""
 
 
-def _cjk_only(text: Any) -> str:
+def _pending_cjk_only(text: Any) -> str:
     return "".join(re.findall(r"[\u4e00-\u9fff]", str(text or "")))
 
 
 def term_text_similarity(text: str, reference: str) -> float:
     """Best similarity between a reference passage and a quoted final segment."""
-    ref = _cjk_only(reference)
+    ref = _pending_cjk_only(reference)
     if not ref:
         return 0.0
     segments = re.findall(r"[“\"]([^”\"]{10,})[”\"]", str(text or ""))
@@ -27273,7 +28467,7 @@ def term_text_similarity(text: str, reference: str) -> float:
         segments = [str(text or "")]
     best = 0.0
     for segment in segments:
-        probe = _cjk_only(segment)
+        probe = _pending_cjk_only(segment)
         if not probe:
             continue
         best = max(best, difflib.SequenceMatcher(
@@ -27281,7 +28475,7 @@ def term_text_similarity(text: str, reference: str) -> float:
     return best
 
 
-def _table_exists(con: sqlite3.Connection, name: str) -> bool:
+def _pending_table_exists(con: sqlite3.Connection, name: str) -> bool:
     row = con.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
     ).fetchone()
@@ -27297,7 +28491,7 @@ def _registry_source_targets(
     state: Dict[str, str] = {}
     sources_by_target: Dict[str, set] = {}
     trusted_by_source: Dict[str, set] = {}
-    if not _table_exists(con, "entity_registry"):
+    if not _pending_table_exists(con, "entity_registry"):
         return by_source, state, sources_by_target, trusted_by_source
     cols = {r[1] for r in con.execute("PRAGMA table_info(entity_registry)")}
     pending_col = "pending_review" if "pending_review" in cols else "0"
@@ -27342,7 +28536,7 @@ def _registry_form_owners(con: sqlite3.Connection) -> Dict[str, List[dict]]:
     that Decision target, not as proof that the entity is absent.
     """
     out: Dict[str, List[dict]] = {}
-    if not _table_exists(con, "entity_registry"):
+    if not _pending_table_exists(con, "entity_registry"):
         return out
     cols = {r[1] for r in con.execute("PRAGMA table_info(entity_registry)")}
     pending_col = "pending_review" if "pending_review" in cols else "0"
@@ -27387,7 +28581,7 @@ def _registry_form_owners(con: sqlite3.Connection) -> Dict[str, List[dict]]:
 
 def _profile_source_keys(root: Path) -> set:
     """Return source keys explicitly covered by the profile's term hints."""
-    profile = _read_json(Path(root) / "input" / "book_profile.json") or {}
+    profile = _pending_read_json(Path(root) / "input" / "book_profile.json") or {}
     out = set()
     for hint in profile.get("translation_hints") or []:
         if not isinstance(hint, str) or "=" not in hint:
@@ -27412,7 +28606,7 @@ def _completed_gloss_keys(tasks: Dict[str, dict], out_dir: Path) -> set:
             continue
         final_path = (Path(out_dir) / str(task.get("chapter_id") or chunk_id[:4])
                       / f"{chunk_id}_final.json")
-        final = _read_json(final_path) or {}
+        final = _pending_read_json(final_path) or {}
         text = body_before_footnotes(final.get("text") or "")
         if not text:
             continue
@@ -27800,10 +28994,10 @@ def load_pending_context(
                 "pending": [], "pending_rows": 0, "tasks": {}, "decisions": {},
                 "decisions_complete": False, "chapters": {}}
 
-    dcon = _connect_ro(decision_path)
-    wcon = _connect_ro(workflow_path)
+    dcon = _pending_connect_ro(decision_path)
+    wcon = _pending_connect_ro(workflow_path)
     try:
-        if not _table_exists(dcon, "pending_backtrack"):
+        if not _pending_table_exists(dcon, "pending_backtrack"):
             pending: List[dict] = []
         else:
             pending = [dict(r) for r in dcon.execute(
@@ -27958,7 +29152,7 @@ def classify_pending_row(
     final_path = (context.get("output_dir") or Path(".")) / base["chapter"] / f"{chunk_id}_final.json"
     final_text = override_map.get(chunk_id)
     if final_text is None:
-        final = _read_json(final_path)
+        final = _pending_read_json(final_path)
         final_text = str(final.get("text") or "") if final else ""
     final_prose = body_before_footnotes(final_text)
     translation_core = _target_core(translation)
@@ -27996,7 +29190,7 @@ def classify_pending_row(
 
     if not str(final_text).strip():
         state = base["state"]
-        if state in NONTERMINAL_STATES:
+        if state in PENDING_NONTERMINAL_STATES:
             base.update(status="covered", reason="nonterminal_final_pending")
         else:
             base.update(status="blocked", reason="final_missing_or_unreadable")
@@ -28015,7 +29209,7 @@ def classify_pending_row(
             )
             return base
         state = base["state"]
-        if state in NONTERMINAL_STATES:
+        if state in PENDING_NONTERMINAL_STATES:
             base.update(
                 status="covered",
                 reason="nonterminal_article_shadow_target_pending",
@@ -28168,7 +29362,7 @@ def classify_pending_row(
         base.update(status="blocked", reason="failed_task_not_in_backtrack_path")
     elif state == "PERMANENTLY_FAILED":
         base.update(status="blocked", reason="permanently_failed_task")
-    elif state in NONTERMINAL_STATES:
+    elif state in PENDING_NONTERMINAL_STATES:
         base.update(status="covered", reason="nonterminal_task_will_consume_decisions")
     elif state == "COMPLETED":
         base.update(status="outstanding", reason="completed_final_still_misses_target")
@@ -28553,7 +29747,7 @@ def _now_iso() -> str:
     return _dt.datetime.now().astimezone().isoformat(timespec="seconds")
 
 
-def _read_json(path: Path) -> Optional[dict]:
+def _name_only_read_json(path: Path) -> Optional[dict]:
     try:
         value = json.loads(Path(path).read_text(encoding="utf-8"))
         return value if isinstance(value, dict) else None
@@ -29004,13 +30198,13 @@ def _load_dirty_items(
         cid = str(task["chunk_id"])
         ch = str(task["chapter_id"])
         final_path = out_dir / ch / f"{cid}_final.json"
-        final = _read_json(final_path)
+        final = _name_only_read_json(final_path)
         loaded.append({
             "task": task,
             "final_path": final_path,
             "final": final,
             "text": str((final or {}).get("text") or ""),
-            "critic": _read_json(out_dir / ch / f"{cid}_critic_report.json"),
+            "critic": _name_only_read_json(out_dir / ch / f"{cid}_critic_report.json"),
         })
     return loaded
 
@@ -29042,13 +30236,13 @@ def _load_completed_items(
         cid = str(task["chunk_id"])
         ch = str(task["chapter_id"])
         final_path = out_dir / ch / f"{cid}_final.json"
-        final = _read_json(final_path)
+        final = _name_only_read_json(final_path)
         loaded.append({
             "task": task,
             "final_path": final_path,
             "final": final,
             "text": str((final or {}).get("text") or ""),
-            "critic": _read_json(out_dir / ch / f"{cid}_critic_report.json"),
+            "critic": _name_only_read_json(out_dir / ch / f"{cid}_critic_report.json"),
         })
     return loaded
 
@@ -29702,7 +30896,7 @@ def _raw_provenance_name_drift_matches(
     final_text = str(item.get("text") or "")
     final_path = Path(item.get("final_path") or "")
     raw_text = ""
-    raw_payload = _read_json(final_path.with_name(
+    raw_payload = _name_only_read_json(final_path.with_name(
         "%s_raw.json" % str(item.get("task", {}).get("chunk_id") or "")))
     if raw_payload:
         raw_text = str(raw_payload.get("text") or "")
@@ -29821,7 +31015,7 @@ def _raw_rewrite_term_drift_matches(
     final_path = Path(item.get("final_path") or "")
     cid = str(item.get("task", {}).get("chunk_id") or "")
     raw_path = final_path.with_name("%s_raw.json" % cid)
-    raw_payload = _read_json(raw_path)
+    raw_payload = _name_only_read_json(raw_path)
     raw_text = str((raw_payload or {}).get("text") or "")
     target = _term_target_core(canonical)
     target_key = _name_key(target)
@@ -29938,7 +31132,7 @@ def _completed_reject_memo_path(root: Path, out_dir: Path) -> Path:
 
 
 def _load_completed_reject_memo(path: Path) -> Dict[str, Any]:
-    payload = _read_json(Path(path)) or {}
+    payload = _name_only_read_json(Path(path)) or {}
     entries = payload.get("entries") if isinstance(payload, dict) else None
     if not isinstance(entries, list):
         entries = []
@@ -30720,13 +31914,13 @@ def audit_name_only_fastpath(
         cid = str(task["chunk_id"])
         ch = str(task["chapter_id"])
         final_path = out_dir / ch / f"{cid}_final.json"
-        final = _read_json(final_path)
+        final = _name_only_read_json(final_path)
         loaded.append({
             "task": task,
             "final_path": final_path,
             "final": final,
             "text": str((final or {}).get("text") or ""),
-            "critic": _read_json(out_dir / ch / f"{cid}_critic_report.json"),
+            "critic": _name_only_read_json(out_dir / ch / f"{cid}_critic_report.json"),
         })
 
     try:
@@ -31028,7 +32222,7 @@ def apply_name_only_fastpath(
             if pipeline is None:
                 pipeline = pipeline_factory(chapter)
                 pipelines[chapter] = pipeline
-        raw_payload = _read_json(final_path.with_name(f"{cid}_raw.json")) or {}
+        raw_payload = _name_only_read_json(final_path.with_name(f"{cid}_raw.json")) or {}
         raw_text = str(raw_payload.get("text") or before)
         try:
             if critic_fn is None:
@@ -31449,7 +32643,7 @@ def apply_completed_name_repair(
             continue
         final_path = Path(item["final_path"])
         report_path = final_path.with_name("%s_critic_report.json" % cid)
-        current_final = _read_json(final_path)
+        current_final = _name_only_read_json(final_path)
         current_text = str((current_final or {}).get("text") or "")
         if not current_final or not current_text:
             action.update(status="kept", reason="final_missing_or_unreadable")
@@ -31462,7 +32656,7 @@ def apply_completed_name_repair(
         current_item.update({
             "text": current_text,
             "final": current_final,
-            "critic": _read_json(report_path),
+            "critic": _name_only_read_json(report_path),
         })
         fresh = _classify_completed_name_candidate(
             current_item, context=context,
@@ -31491,7 +32685,7 @@ def apply_completed_name_repair(
                     pipeline_factory = lambda ch: TranslationPipeline(chapter_id=ch)
                 pipeline = pipeline_factory(chapter)
                 pipelines[chapter] = pipeline
-        raw_payload = _read_json(final_path.with_name("%s_raw.json" % cid)) or {}
+        raw_payload = _name_only_read_json(final_path.with_name("%s_raw.json" % cid)) or {}
         raw_text = str(raw_payload.get("text") or current_text)
         source_text = str(item["task"].get("text_content") or "")
         try:
@@ -31989,7 +33183,7 @@ def _confirmed_term_group_plan(
             continue
         state = str(task.get("state") or "")
         final_path = out_dir / task_chapter / ("%s_final.json" % cid)
-        final_payload = _read_json(final_path)
+        final_payload = _name_only_read_json(final_path)
         final_text = str((final_payload or {}).get("text") or "")
         if not final_text.strip():
             if state == "COMPLETED":
@@ -32060,7 +33254,7 @@ def _confirmed_term_group_plan(
             "changed_spans": _changed_spans(final_text, proposed_text),
             "pending_before": [pending] if pending else [],
             "critic_sha256": _stable_payload_sha256(
-                _read_json(final_path.with_name(
+                _name_only_read_json(final_path.with_name(
                     "%s_critic_report.json" % cid)) or {}),
             "authority": {
                 "positive_chunks": int(match.get("authority_positive_chunks") or 0),
@@ -32298,7 +33492,7 @@ def apply_confirmed_term_drift_repair(
             chapter = str(chunk.get("chapter") or "")
             final_path = out_dir / chapter / ("%s_final.json" % cid)
             report_path = out_dir / chapter / ("%s_critic_report.json" % cid)
-            current_final = _read_json(final_path)
+            current_final = _name_only_read_json(final_path)
             current_text = str((current_final or {}).get("text") or "")
             if not current_final or sha256_text(current_text) != str(
                     chunk.get("final_sha256_before") or ""):
@@ -32329,7 +33523,7 @@ def apply_confirmed_term_drift_repair(
                     chunk.get("final_sha256_after") or ""):
                 action.update(status="kept", reason="proposed_hash_changed")
                 break
-            raw_payload = _read_json(final_path.with_name("%s_raw.json" % cid)) or {}
+            raw_payload = _name_only_read_json(final_path.with_name("%s_raw.json" % cid)) or {}
             raw_text = str(raw_payload.get("text") or current_text)
             pipeline = None
             if critic_fn is None:
@@ -32410,7 +33604,7 @@ def apply_confirmed_term_drift_repair(
                             "schema_version": 1,
                             "at": _now_iso(),
                             "previous_backend_path": (
-                                _read_json(item["report_path"]) or {}).get(
+                                _name_only_read_json(item["report_path"]) or {}).get(
                                     "_backend_path"),
                             "final_sha256": item["proposed_sha256"],
                             "raw_input": "raw" if item["raw_present"] else "final_before",
@@ -32707,7 +33901,7 @@ def _now_iso() -> str:
     return _dt.datetime.now().astimezone().isoformat(timespec="seconds")
 
 
-def _read_json(path: Path) -> Optional[dict]:
+def _name_authority_read_json(path: Path) -> Optional[dict]:
     try:
         value = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
@@ -32738,7 +33932,7 @@ def _authority_table_exists(con: sqlite3.Connection, name: str) -> bool:
     ).fetchone())
 
 
-def _json_list(raw: Any) -> List[str]:
+def _name_authority_json_list(raw: Any) -> List[str]:
     try:
         value = json.loads(raw or "[]")
     except (TypeError, json.JSONDecodeError):
@@ -32779,7 +33973,7 @@ def _alias_owner_key(text: str) -> str:
         "", _decision_source_key(text)).strip()
 
 
-def _similarity(a: str, b: str) -> float:
+def _name_authority_similarity(a: str, b: str) -> float:
     ka, kb = _name_key(a), _name_key(b)
     if not ka or not kb:
         return 0.0
@@ -32847,7 +34041,7 @@ def _authority_registry_rows(con: sqlite3.Connection) -> Tuple[List[dict], str]:
     for row in con.execute(f"SELECT {', '.join(select)} FROM entity_registry ORDER BY id"):
         item = dict(row)
         for field in ("source_names", "context_names", "quarantined_names", "variant_names"):
-            item[field] = _json_list(item.get(field))
+            item[field] = _name_authority_json_list(item.get(field))
         rows.append(item)
     return rows, ""
 
@@ -33077,7 +34271,7 @@ def _term_phrase_variant_evidence(variant: str, canonical: str,
         if not translation:
             continue
         if (_name_key(translation) != variant_key
-                and _similarity(variant, translation) < FORM_ALIGN_SIMILARITY):
+                and _name_authority_similarity(variant, translation) < FORM_ALIGN_SIMILARITY):
             continue
         evidence = _term_phrase_alias_evidence(
             str(decision.get("source_key") or ""), canonical, translation,
@@ -33089,7 +34283,7 @@ def _term_phrase_variant_evidence(variant: str, canonical: str,
             "term_decision_id": int(decision.get("id") or 0),
             "term_source_key": str(decision.get("source_key") or ""),
             "variant_translation": translation,
-            "variant_similarity": round(_similarity(variant, translation), 4),
+            "variant_similarity": round(_name_authority_similarity(variant, translation), 4),
         })
         return out
     return None
@@ -33099,10 +34293,10 @@ def _classify_alias_relation(alias: str, canonical: str, translation: str,
                             owners: Dict[str, set],
                             term_evidence: Optional[dict] = None) -> Tuple[str, float]:
     if term_evidence:
-        return "term_phrase_alias_quarantine", _similarity(canonical, translation)
+        return "term_phrase_alias_quarantine", _name_authority_similarity(canonical, translation)
     if _name_compatible(canonical, translation):
-        return "compatible", _similarity(canonical, translation)
-    similarity = _similarity(canonical, translation)
+        return "compatible", _name_authority_similarity(canonical, translation)
+    similarity = _name_authority_similarity(canonical, translation)
     key = _alias_owner_key(alias)
     if similarity >= FORM_ALIGN_SIMILARITY:
         return "form_align_candidate", similarity
@@ -33410,7 +34604,7 @@ def _align_duplicate_form_action(
         return None, "non_plain_duplicate_targets"
     for index, left in enumerate(targets):
         for right in targets[index + 1:]:
-            if _similarity(left, right) < FORM_ALIGN_SIMILARITY:
+            if _name_authority_similarity(left, right) < FORM_ALIGN_SIMILARITY:
                 return None, "non_form_equivalent_targets"
     ranked = sorted(
         targets,
@@ -34556,7 +35750,7 @@ def _atomic_text(path: Path, text: str) -> None:
     tmp.replace(path)
 
 
-def _read_json(path: Path) -> Optional[dict]:
+def _authority_read_json(path: Path) -> Optional[dict]:
     try:
         value = json.loads(Path(path).read_text(encoding="utf-8"))
         return value if isinstance(value, dict) else None
@@ -34564,7 +35758,7 @@ def _read_json(path: Path) -> Optional[dict]:
         return None
 
 
-def _json_list(raw: Any) -> List[str]:
+def _authority_json_list(raw: Any) -> List[str]:
     if isinstance(raw, list):
         values = raw
     else:
@@ -34580,7 +35774,7 @@ def _json_dump(values: List[str]) -> str:
     return json.dumps(values, ensure_ascii=False)
 
 
-def _table_exists(con: sqlite3.Connection, name: str) -> bool:
+def _authority_table_exists(con: sqlite3.Connection, name: str) -> bool:
     return bool(con.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
     ).fetchone())
@@ -34612,19 +35806,19 @@ def _update_row(
         tuple(params + [row_id]))
 
 
-def _connect_ro(path: Path) -> sqlite3.Connection:
+def _authority_connect_ro(path: Path) -> sqlite3.Connection:
     con = sqlite3.connect(f"file:{Path(path).resolve()}?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
     return con
 
 
-def _cjk_only(value: str) -> str:
+def _authority_cjk_only(value: str) -> str:
     text = re.sub(r"（[^）]*）|\([^)]*\)", "", str(value or "")).strip()
     return text if text and re.fullmatch(r"[\u4e00-\u9fff]+", text) else ""
 
 
 def _one_char_cjk_drift(left: str, right: str) -> bool:
-    a, b = _cjk_only(left), _cjk_only(right)
+    a, b = _authority_cjk_only(left), _authority_cjk_only(right)
     return bool(
         a and b and len(a) == len(b) and a != b
         and sum(x != y for x, y in zip(a, b)) == 1
@@ -34646,7 +35840,7 @@ def _source_fragment_spans(text: str, source_key: str) -> List[Tuple[int, int]]:
 
 
 def _load_registry(con: sqlite3.Connection) -> Tuple[List[dict], str]:
-    if not _table_exists(con, "entity_registry"):
+    if not _authority_table_exists(con, "entity_registry"):
         return [], "entity_registry_missing"
     cols = _columns(con, "entity_registry")
     required = {"id", "canonical_name", "source_names", "variant_names",
@@ -34661,13 +35855,13 @@ def _load_registry(con: sqlite3.Connection) -> Tuple[List[dict], str]:
             "FROM entity_registry ORDER BY id"):
         item = dict(row)
         for field in ("source_names", "variant_names", "quarantined_names"):
-            item[field] = _json_list(item.get(field))
+            item[field] = _authority_json_list(item.get(field))
         rows.append(item)
     return rows, ""
 
 
-def _load_decisions(con: sqlite3.Connection) -> Tuple[List[dict], str]:
-    if not _table_exists(con, "decision_db"):
+def _authority_load_decisions(con: sqlite3.Connection) -> Tuple[List[dict], str]:
+    if not _authority_table_exists(con, "decision_db"):
         return [], "decision_db_missing"
     cols = _columns(con, "decision_db")
     required = {"id", "source_key", "translation", "locked"}
@@ -34681,12 +35875,12 @@ def _load_decisions(con: sqlite3.Connection) -> Tuple[List[dict], str]:
     return rows, ""
 
 
-def _load_tasks(path: Path) -> Tuple[List[dict], str]:
+def _authority_load_tasks(path: Path) -> Tuple[List[dict], str]:
     if not Path(path).exists():
         return [], "workflow_db_missing"
-    con = _connect_ro(path)
+    con = _authority_connect_ro(path)
     try:
-        if not _table_exists(con, "chunk_tasks"):
+        if not _authority_table_exists(con, "chunk_tasks"):
             return [], "workflow_chunk_tasks_missing"
         cols = _columns(con, "chunk_tasks")
         required = {"chunk_id", "chapter_id", "text_content", "state"}
@@ -34701,7 +35895,7 @@ def _load_tasks(path: Path) -> Tuple[List[dict], str]:
 
 
 def _load_pending(con: sqlite3.Connection) -> Tuple[Dict[str, dict], str]:
-    if not _table_exists(con, "pending_backtrack"):
+    if not _authority_table_exists(con, "pending_backtrack"):
         return {}, "pending_backtrack_missing"
     cols = _columns(con, "pending_backtrack")
     required = {"chunk_id", "decision_id", "source_key"}
@@ -34713,7 +35907,7 @@ def _load_pending(con: sqlite3.Connection) -> Tuple[Dict[str, dict], str]:
 
 
 def _load_impacts(con: sqlite3.Connection) -> Tuple[Dict[int, List[str]], str]:
-    if not _table_exists(con, "decision_impact"):
+    if not _authority_table_exists(con, "decision_impact"):
         return {}, "decision_impact_missing"
     cols = _columns(con, "decision_impact")
     required = {"decision_id", "chunk_id"}
@@ -34773,7 +35967,7 @@ def _candidate_repair_text(
     if state != "COMPLETED":
         row.update(status="rerun", reason="nonterminal_will_use_updated_decision")
         return row
-    final = _read_json(final_path)
+    final = _authority_read_json(final_path)
     text = str((final or {}).get("text") or "")
     if not final or not text:
         row.update(status="blocked", reason="completed_final_missing")
@@ -34806,7 +36000,7 @@ def _plan_decision(
 ) -> Optional[Dict[str, Any]]:
     source_key = str(decision.get("source_key") or "").strip()
     old_target = str(decision.get("translation") or "").strip()
-    if not source_key or not _cjk_only(old_target):
+    if not source_key or not _authority_cjk_only(old_target):
         return None
     if _source_tokens(source_key) and len(_source_tokens(source_key)) != 1:
         return None
@@ -34826,7 +36020,7 @@ def _plan_decision(
         return None
     owner = owners[0]
     canonical = str(owner.get("canonical_name") or "")
-    tokens = [token for token in canonical_tokens(canonical) if _cjk_only(token)]
+    tokens = [token for token in canonical_tokens(canonical) if _authority_cjk_only(token)]
     if not tokens:
         return None
     new_target = tokens[0]
@@ -34964,14 +36158,14 @@ def audit_decision_authorities(
         result["errors"].append("decision_db_missing")
         _write_authority_reports(result, jpath, mpath)
         return result
-    con = _connect_ro(db_path)
+    con = _authority_connect_ro(db_path)
     try:
         registry, registry_error = _load_registry(con)
-        decisions, decision_error = _load_decisions(con)
+        decisions, decision_error = _authority_load_decisions(con)
         pending, pending_error = _load_pending(con)
     finally:
         con.close()
-    tasks, task_error = _load_tasks(wf_path)
+    tasks, task_error = _authority_load_tasks(wf_path)
     for error in (registry_error, decision_error, pending_error, task_error):
         if error:
             result["errors"].append(error)
@@ -35086,16 +36280,16 @@ def apply_decision_authority_alignment(
     }
     if not apply:
         _atomic_json(jpath, result)
-        _atomic_text(mpath, _apply_markdown(result))
+        _atomic_text(mpath, _authority_apply_markdown(result))
         return result
     if not plan.get("candidates"):
         result["ok"] = not plan.get("blocked_candidates") and not result["errors"]
         _atomic_json(jpath, result)
-        _atomic_text(mpath, _apply_markdown(result))
+        _atomic_text(mpath, _authority_apply_markdown(result))
         return result
     if result["errors"] or plan.get("blocked_candidates"):
         _atomic_json(jpath, result)
-        _atomic_text(mpath, _apply_markdown(result))
+        _atomic_text(mpath, _authority_apply_markdown(result))
         return result
     backup_path = (out_dir / "decision_authority_align" /
                    str(result["run_id"]) / "decision_db.sqlite.bak")
@@ -35104,7 +36298,7 @@ def apply_decision_authority_alignment(
     except Exception as exc:
         result["errors"].append("backup_failed:%s:%s" % (type(exc).__name__, exc))
         _atomic_json(jpath, result)
-        _atomic_text(mpath, _apply_markdown(result))
+        _atomic_text(mpath, _authority_apply_markdown(result))
         return result
     result["backup_path"] = str(backup_path)
     result["write_attempted"] = True
@@ -35134,8 +36328,8 @@ def apply_decision_authority_alignment(
                 raise RuntimeError("registry_canonical_changed:%s" % rid)
             if str(registry["confidence"]) != "high" or int(registry["pending_review"] or 0):
                 raise RuntimeError("registry_owner_not_active:%s" % rid)
-            variants = _json_list(registry["variant_names"])
-            quarantined = _json_list(registry["quarantined_names"])
+            variants = _authority_json_list(registry["variant_names"])
+            quarantined = _authority_json_list(registry["quarantined_names"])
             to_quarantine = set(candidate.get("variants_to_quarantine") or [])
             new_variants = [value for value in variants
                             if value not in to_quarantine]
@@ -35190,17 +36384,17 @@ def apply_decision_authority_alignment(
             pass
         result["errors"].append("%s:%s" % (type(exc).__name__, exc))
         _atomic_json(jpath, result)
-        _atomic_text(mpath, _apply_markdown(result))
+        _atomic_text(mpath, _authority_apply_markdown(result))
         return result
     finally:
         con.close()
     result["ok"] = not result["errors"]
     _atomic_json(jpath, result)
-    _atomic_text(mpath, _apply_markdown(result))
+    _atomic_text(mpath, _authority_apply_markdown(result))
     return result
 
 
-def _apply_markdown(result: Dict[str, Any]) -> str:
+def _authority_apply_markdown(result: Dict[str, Any]) -> str:
     lines = ["# Decision 权威对齐（受控写入）", "",
              f"- 生成时间: {result.get('generated_at')}",
              f"- 模式: **{result.get('mode')}**",
@@ -35226,7 +36420,7 @@ def _apply_markdown(result: Dict[str, Any]) -> str:
 def _final_text_for_task(root: Path, task: Dict[str, Any]) -> str:
     chunk_id = str(task.get("chunk_id") or "")
     chapter = str(task.get("chapter_id") or chunk_id[:4])
-    payload = _read_json(root / "output" / chapter / f"{chunk_id}_final.json")
+    payload = _authority_read_json(root / "output" / chapter / f"{chunk_id}_final.json")
     return str((payload or {}).get("text") or "")
 
 
@@ -35300,14 +36494,14 @@ def audit_article_shadow_decisions(
             _atomic_json(jpath, result)
             _atomic_text(mpath, _article_alias_markdown(result))
         return result
-    con = _connect_ro(db_path)
+    con = _authority_connect_ro(db_path)
     try:
-        decisions, decision_error = _load_decisions(con)
+        decisions, decision_error = _authority_load_decisions(con)
         pending, pending_error = _load_pending(con)
         impacts, impact_error = _load_impacts(con)
     finally:
         con.close()
-    tasks, task_error = _load_tasks(wf_path)
+    tasks, task_error = _authority_load_tasks(wf_path)
     for error in (decision_error, pending_error, impact_error, task_error):
         if error:
             result["errors"].append(error)
@@ -35674,9 +36868,9 @@ def audit_locked_target_authority_repairs(
         _atomic_text(mpath, _corpus_repair_markdown(result))
         return result
 
-    ro = _connect_ro(db_path)
+    ro = _authority_connect_ro(db_path)
     try:
-        decisions_rows, decision_error = _load_decisions(ro)
+        decisions_rows, decision_error = _authority_load_decisions(ro)
         registry_rows, registry_error = _load_registry(ro)
         pending, pending_error = _load_pending(ro)
     finally:
@@ -35685,7 +36879,7 @@ def audit_locked_target_authority_repairs(
         result["errors"].append(decision_error)
     if registry_error:
         result["errors"].append(registry_error)
-    tasks, task_error = _load_tasks(wf_path)
+    tasks, task_error = _authority_load_tasks(wf_path)
     if task_error:
         result["errors"].append(task_error)
     if pending_error:
@@ -36840,7 +38034,7 @@ def audit_locked_target_authorities(
     if not context.get("available"):
         result["errors"].append(str(context.get("reason") or "pending_context_unavailable"))
         _atomic_json(jpath, result)
-        _atomic_text(mpath, _render_markdown(result))
+        _atomic_text(mpath, _lock_audit_render_markdown(result))
         return result
     snapshot = classify_pending_snapshot(context)
     locked_entries = [
@@ -36937,11 +38131,11 @@ def audit_locked_target_authorities(
         "ok": not result["errors"],
     })
     _atomic_json(jpath, result)
-    _atomic_text(mpath, _render_markdown(result))
+    _atomic_text(mpath, _lock_audit_render_markdown(result))
     return result
 
 
-def _render_markdown(result: Dict[str, Any]) -> str:
+def _lock_audit_render_markdown(result: Dict[str, Any]) -> str:
     lines = ["# 锁定目标权威审计（只读）", "",
              "- 模式: **read_only**",
              "- 生成时间: %s" % result.get("generated_at"),
@@ -36980,11 +38174,11 @@ __all__ = [
 
 TERM_CONTRACT_SCHEMA_VERSION = 1
 DEFAULT_CONTRACT_PATH = "input/term_form_contracts.json"
-DEFAULT_AUDIT_PATH = "output/term_form_contracts.json"
+DEFAULT_TERM_FORM_AUDIT_PATH = "output/term_form_contracts.json"
 DEFAULT_AUDIT_MD_PATH = "output/term_form_contracts.md"
 
 _CJK_FORM_RE = re.compile(r"^[\u4e00-\u9fff·・－\-]+$")
-_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
+_TERM_FORM_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
 _ROLE_SUFFIXES = ("家族", "医生", "琴")
 _FUNCTION_PREFIXES = (
     "的", "了", "着", "地", "得", "在", "和", "与", "把", "被", "是",
@@ -37009,7 +38203,7 @@ _GLOSS_BOUNDARIES = (
     "我", "你", "您", "他", "她", "它",
 )
 
-_SOURCE_GLOSS_RE = re.compile(
+_TERM_FORM_SOURCE_GLOSS_RE = re.compile(
     r"(?P<cjk>[\u4e00-\u9fff·・－\-]{2,40})\s*[（(]\s*"
     r"(?P<source>[A-Za-z][A-Za-z0-9'’\- .]{1,100}?)"
     r"\s*(?:\[\^[^\]]+\]\s*)*[）)]"
@@ -37059,7 +38253,7 @@ def _atomic_text(path: Path, text: str) -> None:
     tmp.replace(path)
 
 
-def _read_json(path: Path) -> dict:
+def _term_contract_read_json(path: Path) -> dict:
     try:
         value = json.loads(Path(path).read_text(encoding="utf-8"))
         return value if isinstance(value, dict) else {}
@@ -37249,7 +38443,7 @@ def _source_gloss_forms(
         if not _source_phrase_spans(row.get("source") or "", source_key):
             continue
         final = body_before_footnotes(row.get("final") or "")
-        for match in _SOURCE_GLOSS_RE.finditer(final):
+        for match in _TERM_FORM_SOURCE_GLOSS_RE.finditer(final):
             if _phrase_key(match.group("source")) != wanted:
                 continue
             form = _gloss_surface_form(match.group("cjk"), target)
@@ -37296,7 +38490,7 @@ def _embedded_source_gloss_forms(
         if not _source_phrase_spans(source_text, source_key):
             continue
         final = body_before_footnotes(str(row.get("final") or ""))
-        for match in _SOURCE_GLOSS_RE.finditer(final):
+        for match in _TERM_FORM_SOURCE_GLOSS_RE.finditer(final):
             phrase = str(match.group("source") or "").strip()
             phrase_tokens = _source_tokens(phrase)
             if (len(phrase_tokens) < 2 or phrase_tokens[-1] != key
@@ -37345,7 +38539,7 @@ def _gloss_extension_forms(
             continue
         # Candidate generation is bounded by the CJK characters actually in
         # the pending text; never synthesize an unseen string.
-        chars = set("".join(_CJK_RUN_RE.findall(joined)))
+        chars = set("".join(_TERM_FORM_CJK_RUN_RE.findall(joined)))
         for pos in range(1, len(base)):
             for inserted in sorted(chars):
                 candidate = base[:pos] + inserted + base[pos:]
@@ -37431,7 +38625,7 @@ def _registry_word_order_forms(
     return out
 
 
-def _completed_corpus(context: Dict[str, Any]) -> Dict[str, Dict[str, str]]:
+def _term_contract_completed_corpus(context: Dict[str, Any]) -> Dict[str, Dict[str, str]]:
     out: Dict[str, Dict[str, str]] = {}
     out_dir = context.get("output_dir") or Path(".")
     for chunk_id, task in (context.get("tasks") or {}).items():
@@ -37439,7 +38633,7 @@ def _completed_corpus(context: Dict[str, Any]) -> Dict[str, Dict[str, str]]:
             continue
         chapter = str(task.get("chapter_id") or str(chunk_id)[:4])
         path = Path(out_dir) / chapter / f"{chunk_id}_final.json"
-        payload = _read_json(path)
+        payload = _term_contract_read_json(path)
         out[str(chunk_id)] = {
             "source": str(task.get("text_content") or ""),
             "final": body_before_footnotes(payload.get("text")),
@@ -37606,7 +38800,7 @@ def _corpus_consensus_forms(
             form = str(near.get("form") or "")
             if not form:
                 continue
-            for run in _CJK_RUN_RE.findall(text):
+            for run in _TERM_FORM_CJK_RUN_RE.findall(text):
                 if form not in run:
                     continue
                 run_len = len(run)
@@ -37869,16 +39063,16 @@ def build_term_form_contracts(
     if not context.get("available"):
         result["errors"].append(str(context.get("reason") or "pending_context_unavailable"))
         _atomic_json(jpath, result)
-        _atomic_text(mpath, _render_markdown(result))
+        _atomic_text(mpath, _term_contract_render_markdown(result))
         return result
-    profile = _read_json(ppath)
+    profile = _term_contract_read_json(ppath)
     if not profile:
         result["errors"].append("profile_missing_or_invalid")
         _atomic_json(jpath, result)
-        _atomic_text(mpath, _render_markdown(result))
+        _atomic_text(mpath, _term_contract_render_markdown(result))
         return result
     profile_forms = _profile_forms(profile)
-    corpus = _completed_corpus(context)
+    corpus = _term_contract_completed_corpus(context)
     decisions = context.get("decisions") or {}
 
     # Unresolved rows need contracts.  For a locked Decision, a contract is
@@ -37905,7 +39099,7 @@ def build_term_form_contracts(
             continue
         core = _target_core(target)
         pending_texts = [
-            body_before_footnotes(_read_json(
+            body_before_footnotes(_term_contract_read_json(
                 Path(out_dir) / str(row.get("chapter") or str(row.get("chunk_id"))[:4])
                 / f"{row.get('chunk_id')}_final.json").get("text"))
             for row in pending_rows]
@@ -38008,7 +39202,7 @@ def build_term_form_contracts(
         for row in pending_rows:
             chunk_id = str(row.get("chunk_id") or "")
             chapter = str(row.get("chapter") or chunk_id[:4])
-            final = _read_json(Path(out_dir) / chapter / f"{chunk_id}_final.json")
+            final = _term_contract_read_json(Path(out_dir) / chapter / f"{chunk_id}_final.json")
             text = body_before_footnotes(final.get("text"))
             match = next((item for item in forms
                           if _contains_name(text, item["form"])), None)
@@ -38052,7 +39246,7 @@ def build_term_form_contracts(
         "ok": not result["errors"],
     })
     _atomic_json(jpath, result)
-    _atomic_text(mpath, _render_markdown(result))
+    _atomic_text(mpath, _term_contract_render_markdown(result))
     return result
 
 
@@ -38074,7 +39268,7 @@ def apply_term_form_contracts(
         return result
     existing_contracts: List[dict] = []
     if cpath.exists():
-        existing = _read_json(cpath)
+        existing = _term_contract_read_json(cpath)
         if int(existing.get("schema_version") or 0) == TERM_CONTRACT_SCHEMA_VERSION:
             existing_contracts = [
                 item for item in existing.get("contracts") or []
@@ -38120,11 +39314,11 @@ def apply_term_form_contracts(
     result.update({"applied": True, "artifact_path": str(cpath),
                    "backup_path": backup})
     _atomic_json(Path(result["json_path"]), result)
-    _atomic_text(Path(result["md_path"]), _render_markdown(result))
+    _atomic_text(Path(result["md_path"]), _term_contract_render_markdown(result))
     return result
 
 
-def _render_markdown(result: Dict[str, Any]) -> str:
+def _term_contract_render_markdown(result: Dict[str, Any]) -> str:
     lines = ["# 术语形态合同（证据约束）", "",
              "- 模式: **%s**" % result.get("mode"),
              "- 写入尝试: `%s`" % result.get("write_attempted"),
@@ -40749,7 +41943,7 @@ def _now_iso() -> str:
     return _dt.datetime.now().astimezone().isoformat(timespec="seconds")
 
 
-def _chapter_sort_key(chapter: str) -> Tuple[int, str]:
+def _gold_chapter_sort_key(chapter: str) -> Tuple[int, str]:
     text = str(chapter or "")
     digits = "".join(ch for ch in text if ch.isdigit())
     return (int(digits) if digits else 10 ** 9, text)
@@ -40793,7 +41987,7 @@ def _validated_gold(note: Dict[str, Any], chapters: Dict[str, str],
             "match_kind": hit.get("match_kind") or "",
             "match_score": hit.get("match_score"),
         })
-    gold.sort(key=lambda item: (_chapter_sort_key(item["chapter"]),
+    gold.sort(key=lambda item: (_gold_chapter_sort_key(item["chapter"]),
                                 int(item.get("offset") or 0), item["quote"]))
     return gold
 
@@ -40846,7 +42040,7 @@ def _select_diverse(notes: Sequence[dict], count: int) -> List[dict]:
     ordered = sorted(
         notes,
         key=lambda n: (-float(n.get("confidence") or 0.0),
-                       _chapter_sort_key((n.get("chapters") or [""])[0]),
+                       _gold_chapter_sort_key((n.get("chapters") or [""])[0]),
                        str(n.get("id") or "")),
     )
     by_chapter: Dict[str, List[dict]] = {}
@@ -40855,7 +42049,7 @@ def _select_diverse(notes: Sequence[dict], count: int) -> List[dict]:
         by_chapter.setdefault(primary, []).append(note)
     selected: List[dict] = []
     seen = set()
-    chapter_order = sorted(by_chapter, key=_chapter_sort_key)
+    chapter_order = sorted(by_chapter, key=_gold_chapter_sort_key)
     while len(selected) < count and chapter_order:
         progressed = False
         for chapter in list(chapter_order):
@@ -41003,7 +42197,7 @@ def build_query_gold_set(
         str(gold.get("chapter") or "")
         for case in cases for gold in (case.get("gold") or [])
         if gold.get("chapter")
-    }, key=_chapter_sort_key)
+    }, key=_gold_chapter_sort_key)
     result["chapter_coverage"] = case_chapters
     result["chapter_manifest"] = chapter_manifest(in_dir)
     result["profile_notes_hash"] = profile_notes_hash(profile)
@@ -41049,7 +42243,7 @@ def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def _sha256_file(path: Path) -> str:
+def _recalibrate_sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as fh:
         for block in iter(lambda: fh.read(1024 * 1024), b""):
@@ -41057,7 +42251,7 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _read_json(path: Path) -> Optional[dict]:
+def _recalibrate_read_json(path: Path) -> Optional[dict]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
@@ -41082,7 +42276,7 @@ def _score_average(report: Optional[dict]) -> Optional[float]:
     return round(sum(vals) / len(vals), 2)
 
 
-def _calibrated_backends() -> set:
+def _recalibrate_calibrated_backends() -> set:
     try:
         from src.config import config as _config
         gate_cfg = _config.get("pipeline.final_gate", {}) or {}
@@ -41138,7 +42332,7 @@ def critic_evidence_state(
     claim to have audited the delivered bytes.
     """
     final_path = Path(final_path)
-    final_payload = _read_json(final_path)
+    final_payload = _recalibrate_read_json(final_path)
     if not final_payload or not isinstance(final_payload.get("text"), str):
         return {
             "status": "missing_final",
@@ -41242,7 +42436,7 @@ def critic_evidence_state(
         backup_path = Path(str(backup))
         if not backup_path.is_absolute():
             backup_path = root / backup_path
-        backup_payload = _read_json(backup_path)
+        backup_payload = _recalibrate_read_json(backup_path)
         if not backup_payload or not isinstance(backup_payload.get("text"), str):
             break
         if _sha256_text(backup_payload["text"]) != before:
@@ -41298,7 +42492,7 @@ def critic_evidence_state(
             backup_path = Path(backup)
             if not backup_path.is_absolute():
                 backup_path = root / backup_path
-            backup_payload = _read_json(backup_path)
+            backup_payload = _recalibrate_read_json(backup_path)
             if not backup_payload or not isinstance(backup_payload.get("text"), str):
                 break
             if _sha256_text(backup_payload["text"]) != before:
@@ -41357,7 +42551,7 @@ def _select_targets(root: Path, scheduler, chapters: Iterable[str],
                     "final_path": str(final_path),
                 })
                 continue
-            report = _read_json(report_path) if report_path.exists() else None
+            report = _recalibrate_read_json(report_path) if report_path.exists() else None
             old_backend = str((report or {}).get("_backend_path") or "missing")
             # Round 158: a normal pipeline report carries
             # ``_audit_target.literary_sha256`` but no ``_reaudit.final_sha256``.
@@ -41387,7 +42581,7 @@ def _select_targets(root: Path, scheduler, chapters: Iterable[str],
 
 
 def _load_final_text(path: Path) -> Optional[str]:
-    data = _read_json(path)
+    data = _recalibrate_read_json(path)
     if not data:
         return None
     text = data.get("text")
@@ -41395,7 +42589,7 @@ def _load_final_text(path: Path) -> Optional[str]:
 
 
 def _load_intermediate_text(path: Path) -> Optional[str]:
-    data = _read_json(path)
+    data = _recalibrate_read_json(path)
     if not data:
         return None
     text = data.get("text")
@@ -41478,16 +42672,24 @@ def _process_one(state: _WorkerState, target: dict, calibrated: set,
         for attempt in range(attempts):
             attempts_used = attempt + 1
             try:
-                report = pipeline.critic_agent.process_chunk(
-                    cid,
-                    source_text,
-                    raw_text,
-                    final_text,
-                    pipeline.style_guide,
-                    entity_registry=entity_registry,
-                    entity_variants=entity_variants,
-                    allow_legacy_fallback=False,
-                )
+                with usage_scope(
+                    chapter_id=chapter_id,
+                    chunk_id=cid,
+                    stage="AUDITING",
+                    task_type="recalibrate_critic",
+                    scheduler_retry=attempt,
+                    logical_call_id=new_logical_call_id("recalibrate"),
+                ):
+                    report = pipeline.critic_agent.process_chunk(
+                        cid,
+                        source_text,
+                        raw_text,
+                        final_text,
+                        pipeline.style_guide,
+                        entity_registry=entity_registry,
+                        entity_variants=entity_variants,
+                        allow_legacy_fallback=False,
+                    )
             except Exception as exc:
                 if attempt + 1 >= attempts or not _is_retryable_exception(exc):
                     raise
@@ -41580,7 +42782,7 @@ def run_recalibrate_critic(
     scheduler = TaskScheduler(db_path=str(root / "db" / "workflow.db"))
     try:
         chapters = _iter_chapter_ids(scheduler) if all_chapters else [str(chapter_id)]
-        calibrated = _calibrated_backends()
+        calibrated = _recalibrate_calibrated_backends()
         targets = _select_targets(root, scheduler, chapters, chunk_ids, calibrated,
                                   force=force)
         if limit is not None:
@@ -41610,7 +42812,7 @@ def run_recalibrate_critic(
         merged_before = None
         merged_path = root / "output" / "沙丘.md"
         if merged_path.exists():
-            merged_before = _sha256_file(merged_path)
+            merged_before = _recalibrate_sha256_file(merged_path)
 
         state = _WorkerState(root, float(low_score_threshold))
         rows: List[dict] = []
@@ -41652,7 +42854,7 @@ def run_recalibrate_critic(
         ]
 
         if merged_before is not None:
-            merged_after = _sha256_file(merged_path) if merged_path.exists() else None
+            merged_after = _recalibrate_sha256_file(merged_path) if merged_path.exists() else None
             summary["merged_sha256_before"] = merged_before
             summary["merged_sha256_after"] = merged_after
             if merged_after != merged_before:
@@ -43859,6 +45061,7 @@ def _config_text(value: Any) -> str:
     return text
 
 
+
 def normalize_api_root(value: Any) -> str:
     """Normalize the API root without duplicating the SDK's ``/v1/systemone``."""
     root = _config_text(value).rstrip("/")
@@ -43872,11 +45075,13 @@ def normalize_api_root(value: Any) -> str:
     return root
 
 
+
 def _api_base_host(value: str) -> str:
     try:
         return urlparse(value or "").netloc
     except Exception:
         return ""
+
 
 
 def _typesafe_sdk_module():
@@ -43885,6 +45090,7 @@ def _typesafe_sdk_module():
         return _sdk
     except ImportError:
         return None
+
 
 
 def classify_backend_error(
@@ -44043,12 +45249,14 @@ def classify_backend_error(
     }
 
 
+
 def _typesafe_sdk_available() -> bool:
     """类型化后端依赖探测（不触发 import，避免每 chunk 重复失败）。"""
     try:
         return importlib.util.find_spec("typesafe_sdk") is not None
     except (ImportError, ValueError):
         return False
+
 
 
 def batch_questions(
@@ -44070,6 +45278,7 @@ def batch_questions(
     if not items:
         return []
     return [dict(items[i:i + limit]) for i in range(0, len(items), limit)]
+
 
 
 class SystemOneBackend:
@@ -44241,31 +45450,109 @@ class JevBackend(SystemOneBackend):
         batch_counts = []
         input_tokens = 0
         output_tokens = 0
+        usage_seen = False
+        usage_context = current_usage_context()
+        logical_call_id = (
+            str(usage_context.get("logical_call_id") or "")
+            or new_logical_call_id("systemone")
+        )
+        ledger_role = str(usage_context.get("role") or "critic")
+        batch_count = len(batches)
 
-        for batch in batches:
-            resp = client.system_one(
-                state=state,
-                questions=batch,
-                model=used_model,
-                timeout=timeout,
-            )
-            batch_counts.append(len(batch))
-            answers_obj = getattr(resp, "answers", None) or {}
-            missing = [qid for qid in batch if qid not in answers_obj]
-            if missing:
-                raise RuntimeError(
-                    "system_one 返回缺少 qid: " + ", ".join(str(q) for q in missing[:8])
-                )
-            for qid, ans in answers_obj.items():
-                if qid not in batch:
-                    raise RuntimeError(f"system_one 返回了未请求的 qid: {qid}")
-                if qid in merged:
-                    raise ValueError(f"重复 qid: {qid}")
-                merged[qid] = self._convert_answer(ans)
-            usage = getattr(resp, "usage", None)
+        for batch_index, batch in enumerate(batches, start=1):
+            call_started = time.monotonic()
             try:
-                input_tokens += int(getattr(usage, "input_tokens", 0) or 0)
-                output_tokens += int(getattr(usage, "output_tokens", 0) or 0)
+                resp = client.system_one(
+                    state=state,
+                    questions=batch,
+                    model=used_model,
+                    timeout=timeout,
+                )
+            except Exception as exc:
+                diag = classify_backend_error(exc)
+                record_llm_call(
+                    backend="typesafe_system_one",
+                    provider=self.provider,
+                    model=used_model,
+                    role=ledger_role,
+                    status="error",
+                    logical_call_id=logical_call_id,
+                    batch_index=batch_index,
+                    batch_count=batch_count,
+                    question_count=len(batch),
+                    transport_attempt=1,
+                    latency_ms=int((time.monotonic() - call_started) * 1000),
+                    prompt=state,
+                    extra={
+                        "base_url_host": _api_base_host(self.api_base),
+                        "error_category": str(diag.get("category") or ""),
+                        "error_type": type(exc).__name__,
+                    },
+                )
+                raise
+
+            usage = getattr(resp, "usage", None)
+            raw_input = getattr(usage, "input_tokens", None) if usage is not None else None
+            raw_output = getattr(usage, "output_tokens", None) if usage is not None else None
+            token_source = (
+                "provider_usage"
+                if raw_input is not None and raw_output is not None
+                else "unavailable"
+            )
+            if token_source == "provider_usage":
+                usage_seen = True
+
+            def _record_system_one(status: str, error: Optional[Exception] = None) -> None:
+                extra = {
+                    "base_url_host": _api_base_host(self.api_base),
+                    "batch_question_count": len(batch),
+                }
+                if error is not None:
+                    extra["error_type"] = type(error).__name__
+                    extra["error_category"] = str(
+                        classify_backend_error(error).get("category") or ""
+                    )
+                record_llm_call(
+                    backend="typesafe_system_one",
+                    provider=self.provider,
+                    model=used_model,
+                    role=ledger_role,
+                    input_tokens=raw_input,
+                    output_tokens=raw_output,
+                    token_source=token_source,
+                    status=status,
+                    logical_call_id=logical_call_id,
+                    batch_index=batch_index,
+                    batch_count=batch_count,
+                    question_count=len(batch),
+                    transport_attempt=1,
+                    latency_ms=int((time.monotonic() - call_started) * 1000),
+                    prompt=state,
+                    extra=extra,
+                )
+
+            try:
+                batch_counts.append(len(batch))
+                answers_obj = getattr(resp, "answers", None) or {}
+                missing = [qid for qid in batch if qid not in answers_obj]
+                if missing:
+                    raise RuntimeError(
+                        "system_one 返回缺少 qid: " + ", ".join(str(q) for q in missing[:8])
+                    )
+                for qid, ans in answers_obj.items():
+                    if qid not in batch:
+                        raise RuntimeError(f"system_one 返回了未请求的 qid: {qid}")
+                    if qid in merged:
+                        raise ValueError(f"重复 qid: {qid}")
+                    merged[qid] = self._convert_answer(ans)
+            except Exception as exc:
+                _record_system_one("invalid_response", exc)
+                raise
+
+            _record_system_one("ok")
+            try:
+                input_tokens += int(raw_input or 0)
+                output_tokens += int(raw_output or 0)
             except (TypeError, ValueError):
                 pass
 
@@ -44284,6 +45571,8 @@ class JevBackend(SystemOneBackend):
             "batch_question_counts": batch_counts,
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
+            "token_source": "provider_usage" if usage_seen else "unavailable",
+            "logical_call_id": logical_call_id,
         }
         # Preserve the caller's original question order for deterministic
         # aggregation downstream.
@@ -44842,6 +46131,7 @@ def _confidence_from_probs(probs: Dict[Any, float]) -> float:
         return 0.0
 
 
+
 def _load_typesafe_config() -> Dict[str, Any]:
     """读取 config.yaml 的 typesafe 节（缺字段时用硬编码默认值）
 
@@ -44906,6 +46196,7 @@ def _load_typesafe_config() -> Dict[str, Any]:
     return defaults
 
 
+
 def get_backend() -> SystemOneBackend:
     """获取默认 System One 后端（懒初始化，从 config.yaml:typesafe 读参数）"""
     global _DEFAULT_BACKEND
@@ -44922,6 +46213,7 @@ def get_backend() -> SystemOneBackend:
             timeout=cfg["timeout"],
         )
     return _DEFAULT_BACKEND
+
 
 
 DEFAULT_THRESHOLDS = {
@@ -45083,13 +46375,23 @@ def synthesize_verdict(
             if zone is None:
                 zone = (noul_uncertain_low, noul_uncertain_high)
             zone_low, zone_high = zone
-            if zone_low <= ans.noul <= zone_high:
+            # Round 162: entity_consistency 存在 per-entity 聚合时，不确定区必须
+            # 用聚合值判断。旧代码先用复合问题的 ans.noul 过全局 zone，若复合
+            # 答案恰好落在 zone 内会在到达下方聚合检查前 continue，从而吞掉
+            # 高置信 per-entity 违规（真实 chunk074 A/B 暴露）。
+            zone_noul = (
+                per_entity_noul
+                if qid == "entity_consistency" and per_entity_noul is not None
+                else ans.noul
+            )
+            if zone_low <= zone_noul <= zone_high:
                 # Round 62: 显式记录"不确定跳过"而非"明确 PASS"
                 skipped_dimensions.append(qid)
                 skipped_reasons[qid] = (
-                    f"uncertain_noul={ans.noul:.2f} ∈ "
+                    f"uncertain_noul={zone_noul:.2f} ∈ "
                     f"[{zone_low}, {zone_high}]"
                     + (" (per-dim)" if qid in per_dim_zones_global else " (global)")
+                    + (" (per-entity 聚合)" if qid == "entity_consistency" and per_entity_noul is not None else "")
                 )
                 continue
         if isinstance(ans, ChoiceAnswer):
@@ -45270,6 +46572,7 @@ def backend_confidence_source(backend) -> str:
     return str(getattr(backend, "backend_kind", type(backend).__name__))
 
 
+
 def build_state(
     source_text: str,
     raw_translation: str,
@@ -45334,6 +46637,7 @@ def build_state(
     }
 
 
+
 def evaluate_chunk(
     source_text: str,
     raw_translation: str,
@@ -45382,7 +46686,19 @@ def evaluate_chunk(
             "canonical": _canon_critic,
             "variants": variants,
         }
-    if entity_variants:
+    entity_mode = _config.typesafe_entity_question_mode
+    local_present_answers: Dict[str, Any] = {}
+    if entity_mode == "hybrid":
+        local_present_answers, absent_registry, _stats = triage_entity_presence(
+            entity_registry_full, literary_translation
+        )
+        per_entity_q = build_per_entity_questions(
+            entity_registry_full,
+            only_source_names=set(absent_registry),
+        )
+        if per_entity_q:
+            questions.update(per_entity_q)
+    elif entity_variants:
         per_entity_q = build_per_entity_questions(entity_registry_full)
         if per_entity_q:
             questions.update(per_entity_q)
@@ -45392,6 +46708,11 @@ def evaluate_chunk(
     # 调 backend（Jev → OpenAICompat fallback）— 一次调用评估所有 questions
     answers = backend.evaluate(state, questions)
     confidence_source = backend_confidence_source(backend)
+
+    # Round 162: hybrid 模式并入本地已确认出现的实体答案；未命中实体仍由
+    # LLM 回答，保留对“缺失是否可接受”的语义复核。
+    if entity_mode == "hybrid" and local_present_answers:
+        answers.update(local_present_answers)
 
     # Round 110: per-entity 确定性护栏 — 规范名/变体确已出现时覆盖 LLM 假阳性
     # （ch08 chunk001: Jev 超时回落 openai_compat 后把 "The manager" 判为违规
@@ -45408,6 +46729,7 @@ def evaluate_chunk(
         entity_registry_full=entity_registry_full,
         confidence_source=confidence_source,
     )
+
 
 
 def to_legacy_scores(verdict: CompositeVerdict) -> Dict[str, Any]:
@@ -45476,6 +46798,7 @@ def to_legacy_scores(verdict: CompositeVerdict) -> Dict[str, Any]:
     return scores
 
 
+
 # Round 72/87: synthesize_verdict / MockBackend 调用的 primitives.py 依赖
 
 PER_ENTITY_KEY_PREFIX = "entity_per_"
@@ -45508,8 +46831,35 @@ def _sanitize_key(source_name: str, used: set) -> str:
     return candidate
 
 
+def build_entity_question_key_map(
+    entity_registry_full: Dict[str, Dict[str, Any]],
+) -> Dict[str, str]:
+    """为完整实体表一次性分配稳定 qid。
+
+    Round 162: hybrid 路径只向 LLM 提交「本地未命中」的子集。若子集重新
+    从零执行 ``_sanitize_key``，发生净化名碰撞时后缀会与完整表的
+    ``flagged_entity_labels`` 映射错位。先在完整表上分配 key，再按子集
+    过滤，可保证 qid 与既有聚合/拒因映射完全一致。
+    """
+    key_map: Dict[str, str] = {}
+    used_keys: set = set()
+    for source_name, info in (entity_registry_full or {}).items():
+        if not source_name:
+            continue
+        if isinstance(info, dict):
+            canonical = info.get("canonical", "") or ""
+        else:
+            canonical = str(info or "")
+        if not canonical:
+            continue
+        key_map[source_name] = _sanitize_key(source_name, used_keys)
+    return key_map
+
+
 def build_per_entity_questions(
     entity_registry_full: Dict[str, Dict[str, Any]],
+    *,
+    only_source_names: Optional[Set[str]] = None,
 ) -> Dict[str, Dict[str, Any]]:
     """为每个登记实体生成独立的 atomic Noul question。
 
@@ -45537,10 +46887,11 @@ def build_per_entity_questions(
         return {}
 
     questions: Dict[str, Dict[str, Any]] = {}
-    used_keys: set = set()
-    for source_name, info in entity_registry_full.items():
-        if not source_name:
+    key_map = build_entity_question_key_map(entity_registry_full)
+    for source_name, key in key_map.items():
+        if only_source_names is not None and source_name not in only_source_names:
             continue
+        info = entity_registry_full.get(source_name)
         if not isinstance(info, dict):
             # 向后兼容：info 可能是 str（仅 canonical）
             canonical = info
@@ -45551,8 +46902,6 @@ def build_per_entity_questions(
 
         if not canonical:
             continue
-
-        key = _sanitize_key(source_name, used_keys)
 
         # 构造 variants 描述
         # 构造 variants 描述（始终定义，避免作用域问题）
@@ -45624,6 +46973,57 @@ def aggregate_per_entity_nouls(
     if not nouls:
         return None
     return max(1.0 - n for n in nouls)
+
+
+def triage_entity_presence(
+    entity_registry_full: Optional[Dict[str, Dict[str, Any]]],
+    lit_text: str,
+) -> Tuple[Dict[str, Any], Dict[str, Dict[str, Any]], Dict[str, int]]:
+    """把实体分为「本地已确认出现」与「需要 LLM 复核的未命中」。
+
+    Round 162: per-entity question 的 criteria 本来就是确定性子串判断。
+    历史 953 个 chunk 中绝大多数实体已在润色稿出现，却仍逐条询问
+    System One，造成 70% 左右的问题数浪费。hybrid 模式先用
+    :func:`entity_present_in_text` 放行已出现实体；只有未命中的少数实体
+    继续进入 LLM，从而保留「缺失是否可接受」的语义复核能力。
+
+    已出现实体的答案与旧路径 Round 110 护栏最终值完全一致
+    （``noul=1.0`` / ``confidence=1.0``），因此不会降低既有判定质量。
+
+    Returns:
+        (local_answers, absent_registry, stats)
+        local_answers: 已出现实体的 ``qid -> NoulAnswer(1.0)``
+        absent_registry: 未命中实体，格式与 build_per_entity_questions 一致
+        stats: total/present/absent 计数
+    """
+    local_answers: Dict[str, NoulAnswer] = {}
+    absent_registry: Dict[str, Dict[str, Any]] = {}
+    stats = {"total": 0, "present": 0, "absent": 0}
+    if not entity_registry_full:
+        return local_answers, absent_registry, stats
+
+    for source_name, qid in build_entity_question_key_map(entity_registry_full).items():
+        info = entity_registry_full.get(source_name)
+        if isinstance(info, dict):
+            canonical = info.get("canonical", "") or ""
+            variants = info.get("variants", []) or []
+        else:
+            canonical = str(info or "")
+            variants = []
+        if not canonical:
+            continue
+        stats["total"] += 1
+        matched = entity_present_in_text(canonical, variants, lit_text)
+        if matched:
+            stats["present"] += 1
+            local_answers[qid] = NoulAnswer(noul=1.0, confidence=1.0)
+        else:
+            stats["absent"] += 1
+            absent_registry[source_name] = {
+                "canonical": canonical,
+                "variants": list(variants) if variants else [],
+            }
+    return local_answers, absent_registry, stats
 
 
 
@@ -45877,7 +47277,7 @@ for _mod_name, _attrs in {
     # Round 87 修复: 旧 shim 漏掉了 primitives.py 的 PER_ENTITY_KEY_PREFIX 常量 /
     # build_per_entity_questions / _sanitize_key 函数, 整合脚本中 MockBackend 等位置
     # 的 `from src.judges.primitives import PER_ENTITY_KEY_PREFIX` 触发 ImportError.
-    "src.judges.primitives": ["VOICE_DRIFT", "REGISTER_MATCH", "ENTITY_CONSISTENCY", "LITERAL_RESIDUE", "SEMANTIC_LOSS", "STYLE_COMPLIANCE_SCORE", "ALL_PRIMITIVES", "build_question_set", "PER_ENTITY_KEY_PREFIX", "build_per_entity_questions", "_sanitize_key", "aggregate_per_entity_nouls", "entity_present_in_text", "apply_entity_presence_override"],
+    "src.judges.primitives": ["VOICE_DRIFT", "REGISTER_MATCH", "ENTITY_CONSISTENCY", "LITERAL_RESIDUE", "SEMANTIC_LOSS", "STYLE_COMPLIANCE_SCORE", "ALL_PRIMITIVES", "build_question_set", "PER_ENTITY_KEY_PREFIX", "build_per_entity_questions", "build_entity_question_key_map", "triage_entity_presence", "_sanitize_key", "aggregate_per_entity_nouls", "entity_present_in_text", "apply_entity_presence_override"],
     "src.judges.typesafe_backend": ["SystemOneBackend", "JevBackend", "OpenAICompatBackend", "MockBackend", "FallbackBackend", "get_backend", "_DEFAULT_BACKEND",
                                     "DEFAULT_API_BASE", "DEFAULT_MODEL", "DEFAULT_MAX_QUESTIONS_PER_BATCH",
                                     "normalize_api_root", "batch_questions", "classify_backend_error"],
@@ -45887,7 +47287,7 @@ for _mod_name, _attrs in {
                          "evaluate_chunk", "to_legacy_scores"],
     "src.judges": ["NoulAnswer", "ChoiceAnswer", "ScoreAnswer", "CompositeVerdict", "Answer",
                    "VOICE_DRIFT", "REGISTER_MATCH", "ENTITY_CONSISTENCY", "LITERAL_RESIDUE", "SEMANTIC_LOSS", "STYLE_COMPLIANCE_SCORE", "ALL_PRIMITIVES", "build_question_set",
-                   "PER_ENTITY_KEY_PREFIX", "build_per_entity_questions", "_sanitize_key", "aggregate_per_entity_nouls",
+                   "PER_ENTITY_KEY_PREFIX", "build_per_entity_questions", "build_entity_question_key_map", "triage_entity_presence", "_sanitize_key", "aggregate_per_entity_nouls",
                    "entity_present_in_text", "apply_entity_presence_override",
                    "SystemOneBackend", "JevBackend", "OpenAICompatBackend", "MockBackend", "FallbackBackend", "get_backend",
                    "DEFAULT_API_BASE", "DEFAULT_MODEL", "DEFAULT_MAX_QUESTIONS_PER_BATCH",
@@ -45922,7 +47322,8 @@ _SRC_SUBMODULES = {
         "get_llm_client", "get_llm_client_for_task", "get_role_model_name", "get_task_extra_body",
         "robust_json_loads", "_build_role_client", "_client_instances",
         "ContentSensitiveError", "UpstreamUnavailableError",
-        "_is_upstream_unavailable_error",
+        "_is_upstream_unavailable_error", "_is_local_request_config_error",
+        "_local_request_config_message",
     ],
     # Round 96: 加 text_match shim 让 CJK 比例原语可在整合模式下访问
     # Round 102 P1: 增加 cjk_ratio 缓存相关符号, 让整合模式下也可访问.
@@ -45977,6 +47378,15 @@ _SRC_SUBMODULES = {
         "TaskLoggingError", "TaskLogger", "now_iso", "new_run_id", "sha256_file",
         "make_logger", "set_active_logger", "get_active_logger", "log_event",
         "log_artifact", "validate_jsonl", "prune_runs",
+    ],
+    "src.usage_ledger": [
+        "USAGE_LEDGER_SCHEMA_VERSION", "USAGE_LEDGER_PATH_ENV",
+        "USAGE_LEDGER_DISABLE_ENV", "USAGE_LEDGER_STRICT_ENV",
+        "USAGE_LEDGER_ALLOW_DETACHED_ENV", "DEFAULT_USAGE_LEDGER_REL",
+        "usage_ledger_path", "new_logical_call_id", "usage_scope",
+        "current_usage_context", "record_llm_call", "read_usage_ledger",
+        "build_usage_report", "format_usage_report", "reconcile_usage_ledger",
+        "write_usage_report", "write_usage_reconciliation",
     ],
     "src.inflight_recovery": [
         "RECOVERY_DIR", "NONTERMINAL_STATES", "RESUME_STAGE",

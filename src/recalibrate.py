@@ -21,6 +21,8 @@ import datetime as _dt
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
+from src.usage_ledger import new_logical_call_id, usage_scope
+
 
 def _utc_now() -> str:
     return _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat()
@@ -30,7 +32,7 @@ def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def _sha256_file(path: Path) -> str:
+def _recalibrate_sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as fh:
         for block in iter(lambda: fh.read(1024 * 1024), b""):
@@ -38,7 +40,7 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _read_json(path: Path) -> Optional[dict]:
+def _recalibrate_read_json(path: Path) -> Optional[dict]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
@@ -63,7 +65,7 @@ def _score_average(report: Optional[dict]) -> Optional[float]:
     return round(sum(vals) / len(vals), 2)
 
 
-def _calibrated_backends() -> set:
+def _recalibrate_calibrated_backends() -> set:
     try:
         from src.config import config as _config
         gate_cfg = _config.get("pipeline.final_gate", {}) or {}
@@ -119,7 +121,7 @@ def critic_evidence_state(
     claim to have audited the delivered bytes.
     """
     final_path = Path(final_path)
-    final_payload = _read_json(final_path)
+    final_payload = _recalibrate_read_json(final_path)
     if not final_payload or not isinstance(final_payload.get("text"), str):
         return {
             "status": "missing_final",
@@ -223,7 +225,7 @@ def critic_evidence_state(
         backup_path = Path(str(backup))
         if not backup_path.is_absolute():
             backup_path = root / backup_path
-        backup_payload = _read_json(backup_path)
+        backup_payload = _recalibrate_read_json(backup_path)
         if not backup_payload or not isinstance(backup_payload.get("text"), str):
             break
         if _sha256_text(backup_payload["text"]) != before:
@@ -279,7 +281,7 @@ def critic_evidence_state(
             backup_path = Path(backup)
             if not backup_path.is_absolute():
                 backup_path = root / backup_path
-            backup_payload = _read_json(backup_path)
+            backup_payload = _recalibrate_read_json(backup_path)
             if not backup_payload or not isinstance(backup_payload.get("text"), str):
                 break
             if _sha256_text(backup_payload["text"]) != before:
@@ -338,7 +340,7 @@ def _select_targets(root: Path, scheduler, chapters: Iterable[str],
                     "final_path": str(final_path),
                 })
                 continue
-            report = _read_json(report_path) if report_path.exists() else None
+            report = _recalibrate_read_json(report_path) if report_path.exists() else None
             old_backend = str((report or {}).get("_backend_path") or "missing")
             # Round 158: a normal pipeline report carries
             # ``_audit_target.literary_sha256`` but no ``_reaudit.final_sha256``.
@@ -368,7 +370,7 @@ def _select_targets(root: Path, scheduler, chapters: Iterable[str],
 
 
 def _load_final_text(path: Path) -> Optional[str]:
-    data = _read_json(path)
+    data = _recalibrate_read_json(path)
     if not data:
         return None
     text = data.get("text")
@@ -376,7 +378,7 @@ def _load_final_text(path: Path) -> Optional[str]:
 
 
 def _load_intermediate_text(path: Path) -> Optional[str]:
-    data = _read_json(path)
+    data = _recalibrate_read_json(path)
     if not data:
         return None
     text = data.get("text")
@@ -459,16 +461,24 @@ def _process_one(state: _WorkerState, target: dict, calibrated: set,
         for attempt in range(attempts):
             attempts_used = attempt + 1
             try:
-                report = pipeline.critic_agent.process_chunk(
-                    cid,
-                    source_text,
-                    raw_text,
-                    final_text,
-                    pipeline.style_guide,
-                    entity_registry=entity_registry,
-                    entity_variants=entity_variants,
-                    allow_legacy_fallback=False,
-                )
+                with usage_scope(
+                    chapter_id=chapter_id,
+                    chunk_id=cid,
+                    stage="AUDITING",
+                    task_type="recalibrate_critic",
+                    scheduler_retry=attempt,
+                    logical_call_id=new_logical_call_id("recalibrate"),
+                ):
+                    report = pipeline.critic_agent.process_chunk(
+                        cid,
+                        source_text,
+                        raw_text,
+                        final_text,
+                        pipeline.style_guide,
+                        entity_registry=entity_registry,
+                        entity_variants=entity_variants,
+                        allow_legacy_fallback=False,
+                    )
             except Exception as exc:
                 if attempt + 1 >= attempts or not _is_retryable_exception(exc):
                     raise
@@ -561,7 +571,7 @@ def run_recalibrate_critic(
     scheduler = TaskScheduler(db_path=str(root / "db" / "workflow.db"))
     try:
         chapters = _iter_chapter_ids(scheduler) if all_chapters else [str(chapter_id)]
-        calibrated = _calibrated_backends()
+        calibrated = _recalibrate_calibrated_backends()
         targets = _select_targets(root, scheduler, chapters, chunk_ids, calibrated,
                                   force=force)
         if limit is not None:
@@ -591,7 +601,7 @@ def run_recalibrate_critic(
         merged_before = None
         merged_path = root / "output" / "沙丘.md"
         if merged_path.exists():
-            merged_before = _sha256_file(merged_path)
+            merged_before = _recalibrate_sha256_file(merged_path)
 
         state = _WorkerState(root, float(low_score_threshold))
         rows: List[dict] = []
@@ -633,7 +643,7 @@ def run_recalibrate_critic(
         ]
 
         if merged_before is not None:
-            merged_after = _sha256_file(merged_path) if merged_path.exists() else None
+            merged_after = _recalibrate_sha256_file(merged_path) if merged_path.exists() else None
             summary["merged_sha256_before"] = merged_before
             summary["merged_sha256_after"] = merged_after
             if merged_after != merged_before:

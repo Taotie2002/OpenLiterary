@@ -23,11 +23,13 @@ import json
 import re
 from typing import Any, Dict, List, Optional
 
+from src.config import config as _config
 from src.judges.typesafe_spec import CompositeVerdict
 from src.judges.primitives import (
     build_question_set,
     build_per_entity_questions,
     apply_entity_presence_override,
+    triage_entity_presence,
 )
 from src.judges.typesafe_backend import get_backend
 from src.judges.verdict import synthesize_verdict
@@ -158,7 +160,19 @@ def evaluate_chunk(
             "canonical": _canon_critic,
             "variants": variants,
         }
-    if entity_variants:
+    entity_mode = _config.typesafe_entity_question_mode
+    local_present_answers: Dict[str, Any] = {}
+    if entity_mode == "hybrid":
+        local_present_answers, absent_registry, _stats = triage_entity_presence(
+            entity_registry_full, literary_translation
+        )
+        per_entity_q = build_per_entity_questions(
+            entity_registry_full,
+            only_source_names=set(absent_registry),
+        )
+        if per_entity_q:
+            questions.update(per_entity_q)
+    elif entity_variants:
         per_entity_q = build_per_entity_questions(entity_registry_full)
         if per_entity_q:
             questions.update(per_entity_q)
@@ -168,6 +182,11 @@ def evaluate_chunk(
     # 调 backend（Jev → OpenAICompat fallback）— 一次调用评估所有 questions
     answers = backend.evaluate(state, questions)
     confidence_source = backend_confidence_source(backend)
+
+    # Round 162: hybrid 模式并入本地已确认出现的实体答案；未命中实体仍由
+    # LLM 回答，保留对“缺失是否可接受”的语义复核。
+    if entity_mode == "hybrid" and local_present_answers:
+        answers.update(local_present_answers)
 
     # Round 110: per-entity 确定性护栏 — 规范名/变体确已出现时覆盖 LLM 假阳性
     # （ch08 chunk001: Jev 超时回落 openai_compat 后把 "The manager" 判为违规

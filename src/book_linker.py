@@ -46,7 +46,7 @@ def _rel(root: Path, path: Path) -> str:
         return str(path)
 
 
-def _read_json(path: Path) -> Optional[Dict[str, Any]]:
+def _book_linker_read_json(path: Path) -> Optional[Dict[str, Any]]:
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
@@ -100,14 +100,14 @@ def _load_tasks(db_path: Path) -> Dict[str, Any]:
 
 
 def _json_chars(path: Path) -> int:
-    data = _read_json(path)
+    data = _book_linker_read_json(path)
     if not isinstance(data, dict):
         return 0
     return len(str(data.get("text") or ""))
 
 
 def _is_fallback(path: Path) -> bool:
-    data = _read_json(path)
+    data = _book_linker_read_json(path)
     if not isinstance(data, dict):
         return False
     meta = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
@@ -120,7 +120,7 @@ def _run_evidence(root: Path, run_id: Optional[str]) -> Dict[str, Any]:
     jsonl = log_dir / f"{rid}.jsonl" if rid else None
     text = log_dir / f"{rid}.log" if rid else None
     seal = log_dir / f"{rid}.sha256" if rid else None
-    sealed = _read_json(seal) if seal and seal.exists() else None
+    sealed = _book_linker_read_json(seal) if seal and seal.exists() else None
     payload = {
         "run_id": rid,
         "jsonl_path": _rel(root, jsonl) if jsonl else "",
@@ -265,7 +265,7 @@ def update_manifest_run_evidence(root: Path, manifest_path: Path,
     """Attach the post-run sealed log hash without touching any final hash."""
     root = Path(root)
     manifest_path = Path(manifest_path)
-    manifest = _read_json(manifest_path)
+    manifest = _book_linker_read_json(manifest_path)
     if not manifest:
         return False
     evidence = manifest.get("run_evidence") if isinstance(manifest.get("run_evidence"), dict) else {}
@@ -310,7 +310,7 @@ def update_manifest_merged(root: Path, manifest_path: Path, merged_path: Path,
     root = Path(root)
     manifest_path = Path(manifest_path)
     merged = Path(merged_path)
-    manifest = _read_json(manifest_path)
+    manifest = _book_linker_read_json(manifest_path)
     if not manifest:
         return {"ok": False, "error": "manifest_missing"}
     if not merged.exists():
@@ -565,7 +565,7 @@ def _check_run_evidence(root: Path, manifest: Dict[str, Any],
         items.append(_item("run.jsonl.events", "fail", "JSONL 事件序列无效",
                            errors=validation.get("errors") or []))
     if sealed:
-        seal = _read_json(seal_path) or {}
+        seal = _book_linker_read_json(seal_path) or {}
         actual = sha256_file(jsonl)
         actual_bytes = jsonl.stat().st_size
 
@@ -638,7 +638,7 @@ def audit_book_links(root: Path, manifest_path: Optional[Path] = None,
     out_dir = Path(output_dir) if output_dir else root / "output"
     dbp = Path(db_path) if db_path else root / "db" / "workflow.db"
     mp = Path(manifest_path) if manifest_path else root / DEFAULT_MANIFEST_PATH
-    manifest = _read_json(mp)
+    manifest = _book_linker_read_json(mp)
     if not manifest:
         return {
             "ok": False, "status": "failed", "manifest_path": _rel(root, mp),

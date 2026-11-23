@@ -74,7 +74,7 @@ def _atomic_text(path: Path, text: str) -> None:
     tmp.replace(path)
 
 
-def _read_json(path: Path) -> Optional[dict]:
+def _target_repair_read_json(path: Path) -> Optional[dict]:
     try:
         value = json.loads(Path(path).read_text(encoding="utf-8"))
         return value if isinstance(value, dict) else None
@@ -83,7 +83,7 @@ def _read_json(path: Path) -> Optional[dict]:
 
 
 def _read_final_text(output_dir: Path, chapter: str, chunk_id: str) -> str:
-    payload = _read_json(Path(output_dir) / chapter / f"{chunk_id}_final.json")
+    payload = _target_repair_read_json(Path(output_dir) / chapter / f"{chunk_id}_final.json")
     if not payload:
         return ""
     return body_before_footnotes(payload.get("text"))
@@ -206,7 +206,7 @@ def audit_decision_target_repairs(
         result["errors"].append(
             str(context.get("reason") or "pending_context_unavailable"))
         _atomic_json(jpath, result)
-        _atomic_text(mpath, _render_markdown(result))
+        _atomic_text(mpath, _target_repair_render_markdown(result))
         return result
 
     term_audit = audit_term_forms(
@@ -221,7 +221,7 @@ def audit_decision_target_repairs(
     result["errors"].extend(str(error) for error in term_audit.get("errors") or [])
     if not term_audit.get("ok"):
         _atomic_json(jpath, result)
-        _atomic_text(mpath, _render_markdown(result))
+        _atomic_text(mpath, _target_repair_render_markdown(result))
         return result
 
     decisions = context.get("decisions") or {}
@@ -332,7 +332,7 @@ def audit_decision_target_repairs(
         "ok": not result["errors"],
     })
     _atomic_json(jpath, result)
-    _atomic_text(mpath, _render_markdown(result))
+    _atomic_text(mpath, _target_repair_render_markdown(result))
     return result
 
 
@@ -500,7 +500,7 @@ def apply_decision_target_repairs(
     return result
 
 
-def _render_markdown(result: Dict[str, Any]) -> str:
+def _target_repair_render_markdown(result: Dict[str, Any]) -> str:
     lines = ["# Decision 目标权威修正（只读）", "",
              "- 生成时间: %s" % result.get("generated_at"),
              "- 模式: **read_only**",

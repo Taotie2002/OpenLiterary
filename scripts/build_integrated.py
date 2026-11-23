@@ -35,6 +35,7 @@ SagaTrans 整合脚本自动构建器
 from __future__ import annotations
 
 import argparse
+import ast
 import builtins
 import os
 import re
@@ -55,8 +56,9 @@ HEADER = '''#!/usr/bin/env python3
 ╔══════════════════════════════════════════════════════════════════╗
 ║        SagaTrans — AI 文学语义编译系统 (单体聚合版)           ║
 ║                                                                ║
-║  此文件由 src/ 下所有模块拼接生成，未改动任何业务逻辑。            ║
-║  用途：方便整体上传至会话式 AI（ChatGPT、Gemini 等）进行全量审计  ║
+║  此文件由 src/ 下所有模块拼接生成；构建器拒绝同名不同实现。        ║
+║  用途：供会话式 AI 或外部审计者读取的全量快照；独立运行仍需 src/、 ║
+║  config.yaml 与依赖（不接受静默 builtin-mock 降级）。                ║
 ║                                                                ║
 ║  生成方式：python scripts/build_integrated.py                  ║
 ║  事实源：  src/ 下散装模块（不含本生成文件）                      ║
@@ -98,6 +100,7 @@ import logging  # P4-1: 引入 logging 框架
 from bisect import bisect_right
 from datetime import datetime
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 import sqlite3
 import psutil
@@ -159,13 +162,14 @@ def print_banner():
            /____/
 
   SagaTrans — AI 文学语义编译系统  (单体聚合版)
-  散装 src/ 聚合 | 用于全量代码审计 / 单文件部署
+  散装 src/ 聚合 | 全量代码审计快照（独立运行需 src/ 与 config.yaml）
 """, file=sys.stderr)
 
 
 # P4-9: 配置加载适配层（向后兼容旧版 _config 全局）
 _config = None
 _config_source = "builtin"
+_config_load_error = None
 try:
     import os as _os_cfg
     _ext_mod = _os_cfg.environ.get("SAGATRANS__CONFIG_MODULE", "").strip()
@@ -177,6 +181,8 @@ try:
             _config = _ext.get_config()
         elif hasattr(_ext, "config"):
             _config = _ext.config
+        else:
+            raise RuntimeError(f"模块 {_ext_mod} 未提供 get_config() 或 config")
         _config_source = f"env:{_ext_mod}"
     else:
         # 2. 探测 src 包上下文（python -m src.translator_agent）
@@ -185,31 +191,43 @@ try:
             _config = _get_config_external()
             _config_source = "src.config"
         except ImportError:
-            # 3. 单文件部署模式：无 src 包时降级到内建默认
+            # 3. 无 src 包时不得静默进入内建 mock；下方显式契约再决定。
             raise
-except ImportError:
-    pass  # 走下方 _BuiltinConfig 兜底
 except Exception as _cfg_err:
-    print(f"[WARN] 加载外部配置失败 ({_cfg_err})，降级到内建默认配置", file=sys.stderr)
+    _config_load_error = f"{type(_cfg_err).__name__}: {_cfg_err}"
 
 if _config is None:
-    # 单文件部署模式：外部配置不可用，使用内建默认配置
+    _strict_config = os.environ.get("SAGATRANS__STRICT") == "1"
+    _allow_builtin = os.environ.get("SAGATRANS_ALLOW_BUILTIN") == "1"
+    if _config_load_error:
+        print(f"[ERROR] 外部配置加载失败（source={_config_source}）: "
+              f"{_config_load_error}", file=sys.stderr)
+    if _strict_config or not _allow_builtin:
+        print("[ERROR] 未加载到真实配置；拒绝用 builtin-mock 跑生产。"
+              "仓库模式请从项目根运行并确保 src.config 可导入；"
+              "仅审计/演示快照可显式设 SAGATRANS_ALLOW_BUILTIN=1。",
+              file=sys.stderr)
+        sys.exit(2)
+    print("[WARN] 已按 SAGATRANS_ALLOW_BUILTIN=1 使用内建 mock 配置；"
+          "该模式不得作为翻译或交付依据。", file=sys.stderr)
+
     class _BuiltinConfig:
-        """单体聚合版内建默认配置（仅在 src.config 不可用时启用）"""
+        """显式允许的审计快照配置；不是生产配置来源。"""
         llm_backend = "mock"
         task_routing = {
-            # Round 25: reference_extraction 默认改为 literal_translator (deepseek-flash) — 与字面直译同模型
             "reference_extraction": {"model": "literal_translator", "params_override": {}},
             "literal_translation": {"model": "literal_translator", "params_override": {}},
             "literary_rewrite": {"model": "primary", "params_override": {}},
             "critic_scoring": {"model": "primary", "params_override": {"temperature": 0.1}},
             "judge_decision": {"model": "primary", "params_override": {}},
         }
-        # Round 126: 模型定义集中于此（唯一事实源）；本地 mlx 支持已移除。
+        # 与 config.yaml / README 的角色表保持一致；仅用于静态审计。
         models = {
-            "literal_translator": {"model_name": "deepseek-v4-flash", "thinking": False},
-            "primary": {"model_name": "MiniMax-M3.1-Flash", "thinking": True},
-            "secondary": {"model_name": "Qwen3.8-Flash-Next-SS", "thinking": False},
+            "literal_translator": {"model_name": "Qwen3.8-Flash-Next-SS",
+                                   "fallback_role": "secondary"},
+            "primary": {"model_name": "MiniMax-M3.1-Flash",
+                        "fallback_role": "secondary"},
+            "secondary": {"model_name": "Deepseek-V4.1-Flash-1017-SS"},
         }
         openai_api = {"api_base": "http://127.0.0.1:1234/v1", "api_key": "lm-studio",
                       "max_retries": 3, "retry_delay": 2.0, "request_timeout": 300}
@@ -242,7 +260,10 @@ if _config is None:
             """Minimal dotted-key access used by pipeline/judgment code."""
             cur = self
             for part in str(key or "").split("."):
-                cur = getattr(cur, part, None)
+                if isinstance(cur, dict):
+                    cur = cur.get(part)
+                else:
+                    cur = getattr(cur, part, None)
                 if cur is None:
                     return default
             return cur
@@ -339,9 +360,6 @@ if _config is None:
             return cfg
 
     _config = _BuiltinConfig()
-    if os.environ.get("SAGATRANS__STRICT") == "1":
-        print("[ERROR] SAGATRANS__STRICT=1 模式下拒绝降级，退出。", file=sys.stderr)
-        sys.exit(2)
 
 
 # ────────────────────────────────────────────────────────────────────
@@ -468,15 +486,20 @@ def extract_class(src: str, class_name: str) -> str:
 
 
 def extract_function(src: str, func_name: str) -> str:
-    """从模块源码中提取指定顶层函数的完整定义（AST 精确定位）"""
+    """从模块源码中提取指定顶层函数的完整定义（含前导装饰器）"""
     import ast
     try:
         tree = ast.parse(src)
     except SyntaxError:
         return ""
+    lines = src.splitlines()
     for node in tree.body:
-        if isinstance(node, ast.FunctionDef) and node.name == func_name:
-            return ast.get_source_segment(src, node) or ""
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == func_name:
+            start_lineno = node.lineno
+            if node.decorator_list:
+                start_lineno = min(d.lineno for d in node.decorator_list)
+            end_lineno = node.end_lineno or node.lineno
+            return "\n".join(lines[start_lineno - 1:end_lineno]) + "\n"
     return ""
 
 
@@ -513,6 +536,8 @@ def build_section_2() -> str:
     robust = extract_function(src, "robust_json_loads")
     # 全局客户端缓存（被 get_llm_client 引用）
     cache = extract_constant(src, "_client_instances")
+    # Round 163: requests 本地代理/URL 配置错误分类常量
+    local_request_errors = extract_constant(src, "_LOCAL_REQUEST_CONFIG_ERRORS")
     # 然后是 class 和 helper 函数（Round 129: 增加配额降级包装器与拆分后的构建函数）
     classes = [extract_class(src, c) for c in [
         "QuotaExhaustedError", "UpstreamUnavailableError",
@@ -520,13 +545,15 @@ def build_section_2() -> str:
         "OpenAICompatibleAdapter", "FallbackRoleAdapter",
     ]]
     helpers = [extract_function(src, f) for f in [
+        "_is_local_request_config_error", "_local_request_config_message",
         "_is_upstream_unavailable_error",
         "_map_effort_for_fallback", "_fallback_levels_for",
         "_build_single_client", "_build_role_client",
         "get_llm_client", "get_llm_client_for_task", "get_role_model_name", "get_task_extra_body",
     ]]
     
-    body = robust + "\n\n\n" + cache + "\n\n\n" + "\n\n\n".join(classes) + "\n\n\n" + "\n\n\n".join(helpers)
+    body = (robust + "\n\n\n" + cache + "\n\n\n" + local_request_errors
+            + "\n\n\n" + "\n\n\n".join(classes) + "\n\n\n" + "\n\n\n".join(helpers))
     return section_comment("2", "LLM 适配层") + body
 
 
@@ -832,6 +859,8 @@ def build_section_11_6() -> str:
         elif isinstance(node, _ast2.FunctionDef) and node.name in (
             "aggregate_per_entity_nouls",
             "build_per_entity_questions",
+            "build_entity_question_key_map",
+            "triage_entity_presence",
             "_sanitize_key",
         ):
             out += _ast2.get_source_segment(src_prim, node) + "\n\n\n"
@@ -1089,7 +1118,7 @@ for _mod_name, _attrs in {
     # Round 87 修复: 旧 shim 漏掉了 primitives.py 的 PER_ENTITY_KEY_PREFIX 常量 /
     # build_per_entity_questions / _sanitize_key 函数, 整合脚本中 MockBackend 等位置
     # 的 `from src.judges.primitives import PER_ENTITY_KEY_PREFIX` 触发 ImportError.
-    "src.judges.primitives": ["VOICE_DRIFT", "REGISTER_MATCH", "ENTITY_CONSISTENCY", "LITERAL_RESIDUE", "SEMANTIC_LOSS", "STYLE_COMPLIANCE_SCORE", "ALL_PRIMITIVES", "build_question_set", "PER_ENTITY_KEY_PREFIX", "build_per_entity_questions", "_sanitize_key", "aggregate_per_entity_nouls", "entity_present_in_text", "apply_entity_presence_override"],
+    "src.judges.primitives": ["VOICE_DRIFT", "REGISTER_MATCH", "ENTITY_CONSISTENCY", "LITERAL_RESIDUE", "SEMANTIC_LOSS", "STYLE_COMPLIANCE_SCORE", "ALL_PRIMITIVES", "build_question_set", "PER_ENTITY_KEY_PREFIX", "build_per_entity_questions", "build_entity_question_key_map", "triage_entity_presence", "_sanitize_key", "aggregate_per_entity_nouls", "entity_present_in_text", "apply_entity_presence_override"],
     "src.judges.typesafe_backend": ["SystemOneBackend", "JevBackend", "OpenAICompatBackend", "MockBackend", "FallbackBackend", "get_backend", "_DEFAULT_BACKEND",
                                     "DEFAULT_API_BASE", "DEFAULT_MODEL", "DEFAULT_MAX_QUESTIONS_PER_BATCH",
                                     "normalize_api_root", "batch_questions", "classify_backend_error"],
@@ -1099,7 +1128,7 @@ for _mod_name, _attrs in {
                          "evaluate_chunk", "to_legacy_scores"],
     "src.judges": ["NoulAnswer", "ChoiceAnswer", "ScoreAnswer", "CompositeVerdict", "Answer",
                    "VOICE_DRIFT", "REGISTER_MATCH", "ENTITY_CONSISTENCY", "LITERAL_RESIDUE", "SEMANTIC_LOSS", "STYLE_COMPLIANCE_SCORE", "ALL_PRIMITIVES", "build_question_set",
-                   "PER_ENTITY_KEY_PREFIX", "build_per_entity_questions", "_sanitize_key", "aggregate_per_entity_nouls",
+                   "PER_ENTITY_KEY_PREFIX", "build_per_entity_questions", "build_entity_question_key_map", "triage_entity_presence", "_sanitize_key", "aggregate_per_entity_nouls",
                    "entity_present_in_text", "apply_entity_presence_override",
                    "SystemOneBackend", "JevBackend", "OpenAICompatBackend", "MockBackend", "FallbackBackend", "get_backend",
                    "DEFAULT_API_BASE", "DEFAULT_MODEL", "DEFAULT_MAX_QUESTIONS_PER_BATCH",
@@ -1134,7 +1163,8 @@ _SRC_SUBMODULES = {
         "get_llm_client", "get_llm_client_for_task", "get_role_model_name", "get_task_extra_body",
         "robust_json_loads", "_build_role_client", "_client_instances",
         "ContentSensitiveError", "UpstreamUnavailableError",
-        "_is_upstream_unavailable_error",
+        "_is_upstream_unavailable_error", "_is_local_request_config_error",
+        "_local_request_config_message",
     ],
     # Round 96: 加 text_match shim 让 CJK 比例原语可在整合模式下访问
     # Round 102 P1: 增加 cjk_ratio 缓存相关符号, 让整合模式下也可访问.
@@ -1189,6 +1219,15 @@ _SRC_SUBMODULES = {
         "TaskLoggingError", "TaskLogger", "now_iso", "new_run_id", "sha256_file",
         "make_logger", "set_active_logger", "get_active_logger", "log_event",
         "log_artifact", "validate_jsonl", "prune_runs",
+    ],
+    "src.usage_ledger": [
+        "USAGE_LEDGER_SCHEMA_VERSION", "USAGE_LEDGER_PATH_ENV",
+        "USAGE_LEDGER_DISABLE_ENV", "USAGE_LEDGER_STRICT_ENV",
+        "USAGE_LEDGER_ALLOW_DETACHED_ENV", "DEFAULT_USAGE_LEDGER_REL",
+        "usage_ledger_path", "new_logical_call_id", "usage_scope",
+        "current_usage_context", "record_llm_call", "read_usage_ledger",
+        "build_usage_report", "format_usage_report", "reconcile_usage_ledger",
+        "write_usage_report", "write_usage_reconciliation",
     ],
     "src.inflight_recovery": [
         "RECOVERY_DIR", "NONTERMINAL_STATES", "RESUME_STAGE",
@@ -1488,6 +1527,7 @@ def build_section_13() -> str:
         ]),
         ("judges/primitives.py", [
             "apply_entity_presence_override", "entity_present_in_text",
+            "build_entity_question_key_map", "triage_entity_presence",
         ]),
         ("judges/verdict.py", [
             "DEFAULT_SOURCE_PROFILES", "_MAX_WIDENED_ZONE_HIGH", "_SOURCE_MARGIN_CONFIDENCE_KEYS", "_SOURCE_MARGIN_THRESHOLD_KEYS",
@@ -1563,7 +1603,7 @@ def build_section_13() -> str:
     # by load_module); runtime cross-module imports are satisfied by the shim
     # below.  Keeping whole modules avoids another hand-maintained symbol list.
     out += section_comment("13.6", "Round 131 全书判断层 / 故事图 / 深读剖面")
-    for rel in ("task_logging.py", "inflight_recovery.py", "judgment_layer.py",
+    for rel in ("task_logging.py", "usage_ledger.py", "inflight_recovery.py", "judgment_layer.py",
                 "artifact_freshness.py", "story_graph.py", "story_graph_query.py",
                 "book_linker.py", "pending_backtrack_reconcile.py",
                 "name_only_fastpath.py", "name_authority_audit.py",
@@ -1786,6 +1826,80 @@ _MODULE_DUNDERS = {
     "__name__", "__package__", "__spec__",
 }
 
+# ``__all__`` is export metadata, not a runtime call target.  Multiple
+# assignments are still flattened, but they cannot change which helper a
+# function resolves at call time.  Keep this exception explicit and narrow.
+_COLLISION_EXEMPT_NAMES = {"__all__"}
+
+
+def _top_level_symbols(source: str) -> dict[str, list[dict]]:
+    """Collect executable top-level definitions for collision checks.
+
+    ``symtable`` answers "is this name bound somewhere?" but deliberately does
+    not answer "was an earlier binding silently replaced?".  That distinction
+    matters in the integrated snapshot because every module shares one module
+    global namespace.
+    """
+    tree = ast.parse(source, filename=str(OUTPUT))
+    # ``ast.get_source_segment`` re-splits the whole source for every node on
+    # Python 3.10.  With more than a thousand top-level definitions that turns
+    # validation into O(n²) and made ``--output`` exceed its 120s test budget.
+    # A single line table is enough for the diagnostic first line.
+    source_lines = source.splitlines()
+    found: dict[str, list[dict]] = {}
+
+    for node in tree.body:
+        entries: list[tuple[str, str]] = []
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            entries.append((node.name, type(node).__name__))
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    entries.append((target.id, "Assign"))
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            entries.append((node.target.id, "AnnAssign"))
+        if not entries:
+            continue
+        line_number = int(getattr(node, "lineno", 0) or 0)
+        first_line = ""
+        if 1 <= line_number <= len(source_lines):
+            first_line = source_lines[line_number - 1].strip()[:120]
+        # AST dump ignores formatting/comments but preserves executable shape:
+        # signatures, constants, branches, calls and assignments.  Identical
+        # dumps are safe to flatten; different dumps are a collision.
+        signature = ast.dump(node, include_attributes=False)
+        for name, kind in entries:
+            found.setdefault(name, []).append({
+                "kind": kind,
+                "line": line_number,
+                "signature": signature,
+                "first_line": first_line,
+            })
+    return found
+
+
+def find_top_level_collisions(source: str) -> tuple[list[dict], list[dict]]:
+    """Return (different-implementation collisions, identical duplicates).
+
+    A collision means the same top-level name is defined by more than one
+    statement with a different AST shape.  Python keeps the last definition;
+    earlier functions that resolve that name through globals silently see the
+    later implementation.  Exact duplicates are benign for runtime semantics
+    (their source is identical) and are reported separately for visibility.
+    """
+    collisions: list[dict] = []
+    identical: list[dict] = []
+    for name, entries in sorted(_top_level_symbols(source).items()):
+        if len(entries) < 2 or name in _COLLISION_EXEMPT_NAMES:
+            continue
+        signatures = {entry["signature"] for entry in entries}
+        item = {"name": name, "entries": entries}
+        if len(signatures) == 1:
+            identical.append(item)
+        else:
+            collisions.append(item)
+    return collisions, identical
+
 
 def find_undefined_globals(source: str) -> list[tuple[str, str]]:
     """Return global names referenced by *source* but never defined/imported.
@@ -1822,17 +1936,115 @@ def find_undefined_globals(source: str) -> list[tuple[str, str]]:
     )
 
 
+def _shimmed_src_modules(source: str) -> set[str]:
+    """Return every generated shim key that names a ``src.*`` module.
+
+    The snapshot has two shim tables: the main ``_SRC_SUBMODULES`` mapping and
+    a separate ``src.judges.*`` compatibility table iterated inline.  Scanning
+    only the first produced false-positive warnings for modules the second
+    table already exposes.
+    """
+    tree = ast.parse(source, filename=str(OUTPUT))
+    modules: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Dict):
+            continue
+        for key in node.keys:
+            if (isinstance(key, ast.Constant) and isinstance(key.value, str)
+                    and key.value.startswith("src.")):
+                modules.add(key.value)
+    return modules
+
+
+def find_uncovered_lazy_src_imports(source: str) -> list[tuple[str, int]]:
+    """Find function-local ``from src.X import ...`` modules without a shim.
+
+    ``find_undefined_globals`` proves that the imported *name* is syntactically
+    bound; it cannot prove that the source module is available when the
+    generated snapshot runs without the repository's ``src/`` package.  This
+    scanner closes that blind spot without pretending the audit snapshot is a
+    standalone deployment.  Results are advisory in ``validate_generated``.
+    """
+    shimmed = _shimmed_src_modules(source)
+    hits: set[tuple[str, int]] = set()
+
+    class _Visitor(ast.NodeVisitor):
+        def __init__(self) -> None:
+            self.function_depth = 0
+
+        def _visit_function(self, node: ast.AST) -> None:
+            self.function_depth += 1
+            self.generic_visit(node)
+            self.function_depth -= 1
+
+        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+            self._visit_function(node)
+
+        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+            self._visit_function(node)
+
+        def visit_Lambda(self, node: ast.Lambda) -> None:
+            self._visit_function(node)
+
+        def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+            if self.function_depth <= 0 or not node.module:
+                return
+            modules: set[str] = set()
+            if node.module.startswith("src."):
+                modules.add(node.module)
+            elif node.module == "src":
+                modules.update(f"src.{alias.name}" for alias in node.names
+                               if alias.name != "*")
+            for module in modules:
+                if module not in shimmed:
+                    hits.add((module, int(getattr(node, "lineno", 0) or 0)))
+            self.generic_visit(node)
+
+    _Visitor().visit(ast.parse(source, filename=str(OUTPUT)))
+    return sorted(hits, key=lambda item: (item[1], item[0]))
+
+
 def validate_generated(source: str, verbose: bool = True) -> bool:
-    """Fail closed when the snapshot has unresolved global names."""
+    """Fail closed when the snapshot has unresolved names or symbol collisions."""
+    ok = True
+    collisions, identical = find_top_level_collisions(source)
+    if collisions:
+        ok = False
+        print(f"❌ 顶层符号冲突: {len(collisions)} 组（后定义会覆盖前定义）",
+              file=sys.stderr)
+        for item in collisions[:20]:
+            entries = item["entries"]
+            locations = ", ".join(
+                f"L{entry['line']} {entry['kind']}" for entry in entries)
+            print(f"   - {item['name']}: {locations}", file=sys.stderr)
+            for entry in entries:
+                print(f"       L{entry['line']}: {entry['first_line']}",
+                      file=sys.stderr)
+    elif verbose:
+        print(f"✅ 顶层符号冲突: 0 组（{len(identical)} 组完全重复）")
+
     missing = find_undefined_globals(source)
     if not missing:
         if verbose:
             print("✅ 自由名完整性: 0 缺失")
-        return True
-    print(f"❌ 自由名完整性: {len(missing)} 个未定义全局名", file=sys.stderr)
-    for name, contexts in missing[:20]:
-        print(f"   - {name} ← {contexts}", file=sys.stderr)
-    return False
+    else:
+        ok = False
+        print(f"❌ 自由名完整性: {len(missing)} 个未定义全局名", file=sys.stderr)
+        for name, contexts in missing[:20]:
+            print(f"   - {name} ← {contexts}", file=sys.stderr)
+
+    lazy_uncovered = find_uncovered_lazy_src_imports(source)
+    if lazy_uncovered:
+        print(
+            f"⚠️ 单体快照惰性 src.* 导入覆盖: {len(lazy_uncovered)} 处未注册 shim；"
+            "这些路径仅在带 src/ 的仓库模式或已内联依赖时可用",
+            file=sys.stderr,
+        )
+        for module, line in lazy_uncovered[:20]:
+            print(f"   - L{line}: {module}", file=sys.stderr)
+    elif verbose:
+        print("✅ 单体快照惰性 src.* 导入: 全部有 shim")
+    return ok
 
 
 def main():

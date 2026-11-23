@@ -121,6 +121,9 @@ class TestCriticRegistryParentheticalStripped:
                 captured["questions"] = questions
                 return _compliant_answers(questions)
 
+        from src.config import config as _config
+        monkeypatch.setitem(_config._data.setdefault("typesafe", {}),
+                            "entity_question_mode", "llm")
         monkeypatch.setattr(judge_mod, "get_backend", lambda: _FakeBackend())
         ta.evaluate_chunk(
             source_text="Did you fall over the blackmailer in the hall?",
@@ -153,6 +156,9 @@ class TestCriticRegistryParentheticalStripped:
             allow_openai_fallback=False, enabled=True, timeout=30.0,
         )
         fb.primary = _FakeJev()
+        from src.config import config as _config
+        monkeypatch.setitem(_config._data.setdefault("typesafe", {}),
+                            "entity_question_mode", "llm")
         monkeypatch.setattr(judges_pkg, "get_backend", lambda: fb)
         from src.agents.critic_agent import CriticAgent
         agent = CriticAgent()

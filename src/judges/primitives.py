@@ -34,7 +34,9 @@ from __future__ import annotations
 
 import copy
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+from src.judges.typesafe_spec import NoulAnswer
 
 
 # ────────────────────────────────────────────────────────────────────────
@@ -188,8 +190,35 @@ def _sanitize_key(source_name: str, used: set) -> str:
     return candidate
 
 
+def build_entity_question_key_map(
+    entity_registry_full: Dict[str, Dict[str, Any]],
+) -> Dict[str, str]:
+    """为完整实体表一次性分配稳定 qid。
+
+    Round 162: hybrid 路径只向 LLM 提交「本地未命中」的子集。若子集重新
+    从零执行 ``_sanitize_key``，发生净化名碰撞时后缀会与完整表的
+    ``flagged_entity_labels`` 映射错位。先在完整表上分配 key，再按子集
+    过滤，可保证 qid 与既有聚合/拒因映射完全一致。
+    """
+    key_map: Dict[str, str] = {}
+    used_keys: set = set()
+    for source_name, info in (entity_registry_full or {}).items():
+        if not source_name:
+            continue
+        if isinstance(info, dict):
+            canonical = info.get("canonical", "") or ""
+        else:
+            canonical = str(info or "")
+        if not canonical:
+            continue
+        key_map[source_name] = _sanitize_key(source_name, used_keys)
+    return key_map
+
+
 def build_per_entity_questions(
     entity_registry_full: Dict[str, Dict[str, Any]],
+    *,
+    only_source_names: Optional[Set[str]] = None,
 ) -> Dict[str, Dict[str, Any]]:
     """为每个登记实体生成独立的 atomic Noul question。
 
@@ -217,10 +246,11 @@ def build_per_entity_questions(
         return {}
 
     questions: Dict[str, Dict[str, Any]] = {}
-    used_keys: set = set()
-    for source_name, info in entity_registry_full.items():
-        if not source_name:
+    key_map = build_entity_question_key_map(entity_registry_full)
+    for source_name, key in key_map.items():
+        if only_source_names is not None and source_name not in only_source_names:
             continue
+        info = entity_registry_full.get(source_name)
         if not isinstance(info, dict):
             # 向后兼容：info 可能是 str（仅 canonical）
             canonical = info
@@ -231,8 +261,6 @@ def build_per_entity_questions(
 
         if not canonical:
             continue
-
-        key = _sanitize_key(source_name, used_keys)
 
         # 构造 variants 描述
         # 构造 variants 描述（始终定义，避免作用域问题）
@@ -377,6 +405,57 @@ def entity_present_in_text(
     return None
 
 
+def triage_entity_presence(
+    entity_registry_full: Optional[Dict[str, Dict[str, Any]]],
+    lit_text: str,
+) -> Tuple[Dict[str, Any], Dict[str, Dict[str, Any]], Dict[str, int]]:
+    """把实体分为「本地已确认出现」与「需要 LLM 复核的未命中」。
+
+    Round 162: per-entity question 的 criteria 本来就是确定性子串判断。
+    历史 953 个 chunk 中绝大多数实体已在润色稿出现，却仍逐条询问
+    System One，造成 70% 左右的问题数浪费。hybrid 模式先用
+    :func:`entity_present_in_text` 放行已出现实体；只有未命中的少数实体
+    继续进入 LLM，从而保留「缺失是否可接受」的语义复核能力。
+
+    已出现实体的答案与旧路径 Round 110 护栏最终值完全一致
+    （``noul=1.0`` / ``confidence=1.0``），因此不会降低既有判定质量。
+
+    Returns:
+        (local_answers, absent_registry, stats)
+        local_answers: 已出现实体的 ``qid -> NoulAnswer(1.0)``
+        absent_registry: 未命中实体，格式与 build_per_entity_questions 一致
+        stats: total/present/absent 计数
+    """
+    local_answers: Dict[str, NoulAnswer] = {}
+    absent_registry: Dict[str, Dict[str, Any]] = {}
+    stats = {"total": 0, "present": 0, "absent": 0}
+    if not entity_registry_full:
+        return local_answers, absent_registry, stats
+
+    for source_name, qid in build_entity_question_key_map(entity_registry_full).items():
+        info = entity_registry_full.get(source_name)
+        if isinstance(info, dict):
+            canonical = info.get("canonical", "") or ""
+            variants = info.get("variants", []) or []
+        else:
+            canonical = str(info or "")
+            variants = []
+        if not canonical:
+            continue
+        stats["total"] += 1
+        matched = entity_present_in_text(canonical, variants, lit_text)
+        if matched:
+            stats["present"] += 1
+            local_answers[qid] = NoulAnswer(noul=1.0, confidence=1.0)
+        else:
+            stats["absent"] += 1
+            absent_registry[source_name] = {
+                "canonical": canonical,
+                "variants": list(variants) if variants else [],
+            }
+    return local_answers, absent_registry, stats
+
+
 def apply_entity_presence_override(
     answers: Dict[str, Any],
     entity_registry_full: Optional[Dict[str, Dict[str, Any]]],
@@ -409,10 +488,9 @@ def apply_entity_presence_override(
     overrides: List[Dict[str, Any]] = []
     # key 回放必须与 build_per_entity_questions 完全同序（同样的 skip 条件 +
     # _sanitize_key 调用顺序），否则多实体 key 冲突（_2/_3 后缀）会错位。
-    used_keys: set = set()
-    for source_name, info in entity_registry_full.items():
-        if not source_name:
-            continue
+    key_map = build_entity_question_key_map(entity_registry_full)
+    for source_name, qid in key_map.items():
+        info = entity_registry_full.get(source_name)
         if isinstance(info, dict):
             canonical = info.get("canonical", "") or ""
             variants = info.get("variants", []) or []
@@ -421,7 +499,6 @@ def apply_entity_presence_override(
             variants = []
         if not canonical:
             continue
-        qid = _sanitize_key(source_name, used_keys)
         ans = answers.get(qid)
         if ans is None or not hasattr(ans, "noul"):
             continue

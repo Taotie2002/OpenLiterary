@@ -68,7 +68,7 @@ def _now_iso() -> str:
     return _dt.datetime.now().astimezone().isoformat(timespec="seconds")
 
 
-def _read_json(path: Path) -> Optional[dict]:
+def _name_only_read_json(path: Path) -> Optional[dict]:
     try:
         value = json.loads(Path(path).read_text(encoding="utf-8"))
         return value if isinstance(value, dict) else None
@@ -519,13 +519,13 @@ def _load_dirty_items(
         cid = str(task["chunk_id"])
         ch = str(task["chapter_id"])
         final_path = out_dir / ch / f"{cid}_final.json"
-        final = _read_json(final_path)
+        final = _name_only_read_json(final_path)
         loaded.append({
             "task": task,
             "final_path": final_path,
             "final": final,
             "text": str((final or {}).get("text") or ""),
-            "critic": _read_json(out_dir / ch / f"{cid}_critic_report.json"),
+            "critic": _name_only_read_json(out_dir / ch / f"{cid}_critic_report.json"),
         })
     return loaded
 
@@ -557,13 +557,13 @@ def _load_completed_items(
         cid = str(task["chunk_id"])
         ch = str(task["chapter_id"])
         final_path = out_dir / ch / f"{cid}_final.json"
-        final = _read_json(final_path)
+        final = _name_only_read_json(final_path)
         loaded.append({
             "task": task,
             "final_path": final_path,
             "final": final,
             "text": str((final or {}).get("text") or ""),
-            "critic": _read_json(out_dir / ch / f"{cid}_critic_report.json"),
+            "critic": _name_only_read_json(out_dir / ch / f"{cid}_critic_report.json"),
         })
     return loaded
 
@@ -1217,7 +1217,7 @@ def _raw_provenance_name_drift_matches(
     final_text = str(item.get("text") or "")
     final_path = Path(item.get("final_path") or "")
     raw_text = ""
-    raw_payload = _read_json(final_path.with_name(
+    raw_payload = _name_only_read_json(final_path.with_name(
         "%s_raw.json" % str(item.get("task", {}).get("chunk_id") or "")))
     if raw_payload:
         raw_text = str(raw_payload.get("text") or "")
@@ -1336,7 +1336,7 @@ def _raw_rewrite_term_drift_matches(
     final_path = Path(item.get("final_path") or "")
     cid = str(item.get("task", {}).get("chunk_id") or "")
     raw_path = final_path.with_name("%s_raw.json" % cid)
-    raw_payload = _read_json(raw_path)
+    raw_payload = _name_only_read_json(raw_path)
     raw_text = str((raw_payload or {}).get("text") or "")
     target = _term_target_core(canonical)
     target_key = _name_key(target)
@@ -1453,7 +1453,7 @@ def _completed_reject_memo_path(root: Path, out_dir: Path) -> Path:
 
 
 def _load_completed_reject_memo(path: Path) -> Dict[str, Any]:
-    payload = _read_json(Path(path)) or {}
+    payload = _name_only_read_json(Path(path)) or {}
     entries = payload.get("entries") if isinstance(payload, dict) else None
     if not isinstance(entries, list):
         entries = []
@@ -2235,13 +2235,13 @@ def audit_name_only_fastpath(
         cid = str(task["chunk_id"])
         ch = str(task["chapter_id"])
         final_path = out_dir / ch / f"{cid}_final.json"
-        final = _read_json(final_path)
+        final = _name_only_read_json(final_path)
         loaded.append({
             "task": task,
             "final_path": final_path,
             "final": final,
             "text": str((final or {}).get("text") or ""),
-            "critic": _read_json(out_dir / ch / f"{cid}_critic_report.json"),
+            "critic": _name_only_read_json(out_dir / ch / f"{cid}_critic_report.json"),
         })
 
     try:
@@ -2543,7 +2543,7 @@ def apply_name_only_fastpath(
             if pipeline is None:
                 pipeline = pipeline_factory(chapter)
                 pipelines[chapter] = pipeline
-        raw_payload = _read_json(final_path.with_name(f"{cid}_raw.json")) or {}
+        raw_payload = _name_only_read_json(final_path.with_name(f"{cid}_raw.json")) or {}
         raw_text = str(raw_payload.get("text") or before)
         try:
             if critic_fn is None:
@@ -2964,7 +2964,7 @@ def apply_completed_name_repair(
             continue
         final_path = Path(item["final_path"])
         report_path = final_path.with_name("%s_critic_report.json" % cid)
-        current_final = _read_json(final_path)
+        current_final = _name_only_read_json(final_path)
         current_text = str((current_final or {}).get("text") or "")
         if not current_final or not current_text:
             action.update(status="kept", reason="final_missing_or_unreadable")
@@ -2977,7 +2977,7 @@ def apply_completed_name_repair(
         current_item.update({
             "text": current_text,
             "final": current_final,
-            "critic": _read_json(report_path),
+            "critic": _name_only_read_json(report_path),
         })
         fresh = _classify_completed_name_candidate(
             current_item, context=context,
@@ -3006,7 +3006,7 @@ def apply_completed_name_repair(
                     pipeline_factory = lambda ch: TranslationPipeline(chapter_id=ch)
                 pipeline = pipeline_factory(chapter)
                 pipelines[chapter] = pipeline
-        raw_payload = _read_json(final_path.with_name("%s_raw.json" % cid)) or {}
+        raw_payload = _name_only_read_json(final_path.with_name("%s_raw.json" % cid)) or {}
         raw_text = str(raw_payload.get("text") or current_text)
         source_text = str(item["task"].get("text_content") or "")
         try:
@@ -3504,7 +3504,7 @@ def _confirmed_term_group_plan(
             continue
         state = str(task.get("state") or "")
         final_path = out_dir / task_chapter / ("%s_final.json" % cid)
-        final_payload = _read_json(final_path)
+        final_payload = _name_only_read_json(final_path)
         final_text = str((final_payload or {}).get("text") or "")
         if not final_text.strip():
             if state == "COMPLETED":
@@ -3575,7 +3575,7 @@ def _confirmed_term_group_plan(
             "changed_spans": _changed_spans(final_text, proposed_text),
             "pending_before": [pending] if pending else [],
             "critic_sha256": _stable_payload_sha256(
-                _read_json(final_path.with_name(
+                _name_only_read_json(final_path.with_name(
                     "%s_critic_report.json" % cid)) or {}),
             "authority": {
                 "positive_chunks": int(match.get("authority_positive_chunks") or 0),
@@ -3813,7 +3813,7 @@ def apply_confirmed_term_drift_repair(
             chapter = str(chunk.get("chapter") or "")
             final_path = out_dir / chapter / ("%s_final.json" % cid)
             report_path = out_dir / chapter / ("%s_critic_report.json" % cid)
-            current_final = _read_json(final_path)
+            current_final = _name_only_read_json(final_path)
             current_text = str((current_final or {}).get("text") or "")
             if not current_final or sha256_text(current_text) != str(
                     chunk.get("final_sha256_before") or ""):
@@ -3844,7 +3844,7 @@ def apply_confirmed_term_drift_repair(
                     chunk.get("final_sha256_after") or ""):
                 action.update(status="kept", reason="proposed_hash_changed")
                 break
-            raw_payload = _read_json(final_path.with_name("%s_raw.json" % cid)) or {}
+            raw_payload = _name_only_read_json(final_path.with_name("%s_raw.json" % cid)) or {}
             raw_text = str(raw_payload.get("text") or current_text)
             pipeline = None
             if critic_fn is None:
@@ -3925,7 +3925,7 @@ def apply_confirmed_term_drift_repair(
                             "schema_version": 1,
                             "at": _now_iso(),
                             "previous_backend_path": (
-                                _read_json(item["report_path"]) or {}).get(
+                                _name_only_read_json(item["report_path"]) or {}).get(
                                     "_backend_path"),
                             "final_sha256": item["proposed_sha256"],
                             "raw_input": "raw" if item["raw_present"] else "final_before",

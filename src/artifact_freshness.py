@@ -379,7 +379,7 @@ def load_story_graph_checked(root: Path, path: Path,
     }
 
 
-def _as_list(value: Any) -> List[Any]:
+def _artifact_as_list(value: Any) -> List[Any]:
     if value is None:
         return []
     if isinstance(value, list):
@@ -389,7 +389,7 @@ def _as_list(value: Any) -> List[Any]:
 
 def _gold_errors(case: Dict[str, Any], chapter_texts: Dict[str, str],
                  min_similarity: float = 0.9) -> List[str]:
-    gold = _as_list(case.get("gold") or case.get("gold_spans"))
+    gold = _artifact_as_list(case.get("gold") or case.get("gold_spans"))
     if not gold:
         if case.get("answerable") is False or case.get("negative") is True:
             return []

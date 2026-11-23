@@ -17,6 +17,9 @@ pyyaml>=6.0
 # LLM HTTP 调用（OpenAI-Compatible: LM Studio, vLLM, Ollama, 云厂商）
 requests>=2.31.0
 
+# SOCKS 代理支持（ALL_PROXY=socks5h://...）；requests 不自带该能力。
+PySocks>=1.7.1
+
 # 进程/内存监控
 psutil>=5.9.0
 
@@ -59,7 +62,7 @@ lxml>=4.9.0
 # ===========================
 # 备注
 # ===========================
-# 1. 核心管线运行时需：pyyaml, requests, psutil, json-repair（详见 requirements-core.txt）
+# 1. 核心管线运行时需：pyyaml, requests, PySocks, psutil, json-repair（详见 requirements-core.txt）
 # 2. System One 判断后端另需：typesafe-sdk, httpx2（生产默认启用，故在 core 中声明）
 # 3. EPUB 预处理需：ebooklib, beautifulsoup4, lxml
 # 4. 标注为 # 的依赖均为可选，未启用功能

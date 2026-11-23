@@ -24,6 +24,11 @@ from src.judges.typesafe_spec import (
     ScoreAnswer,
     Answer,
 )
+from src.usage_ledger import (
+    current_usage_context,
+    new_logical_call_id,
+    record_llm_call,
+)
 
 logger = __import__("logging").getLogger("sagatrans.judges")
 
@@ -459,31 +464,109 @@ class JevBackend(SystemOneBackend):
         batch_counts = []
         input_tokens = 0
         output_tokens = 0
+        usage_seen = False
+        usage_context = current_usage_context()
+        logical_call_id = (
+            str(usage_context.get("logical_call_id") or "")
+            or new_logical_call_id("systemone")
+        )
+        ledger_role = str(usage_context.get("role") or "critic")
+        batch_count = len(batches)
 
-        for batch in batches:
-            resp = client.system_one(
-                state=state,
-                questions=batch,
-                model=used_model,
-                timeout=timeout,
-            )
-            batch_counts.append(len(batch))
-            answers_obj = getattr(resp, "answers", None) or {}
-            missing = [qid for qid in batch if qid not in answers_obj]
-            if missing:
-                raise RuntimeError(
-                    "system_one 返回缺少 qid: " + ", ".join(str(q) for q in missing[:8])
-                )
-            for qid, ans in answers_obj.items():
-                if qid not in batch:
-                    raise RuntimeError(f"system_one 返回了未请求的 qid: {qid}")
-                if qid in merged:
-                    raise ValueError(f"重复 qid: {qid}")
-                merged[qid] = self._convert_answer(ans)
-            usage = getattr(resp, "usage", None)
+        for batch_index, batch in enumerate(batches, start=1):
+            call_started = time.monotonic()
             try:
-                input_tokens += int(getattr(usage, "input_tokens", 0) or 0)
-                output_tokens += int(getattr(usage, "output_tokens", 0) or 0)
+                resp = client.system_one(
+                    state=state,
+                    questions=batch,
+                    model=used_model,
+                    timeout=timeout,
+                )
+            except Exception as exc:
+                diag = classify_backend_error(exc)
+                record_llm_call(
+                    backend="typesafe_system_one",
+                    provider=self.provider,
+                    model=used_model,
+                    role=ledger_role,
+                    status="error",
+                    logical_call_id=logical_call_id,
+                    batch_index=batch_index,
+                    batch_count=batch_count,
+                    question_count=len(batch),
+                    transport_attempt=1,
+                    latency_ms=int((time.monotonic() - call_started) * 1000),
+                    prompt=state,
+                    extra={
+                        "base_url_host": _api_base_host(self.api_base),
+                        "error_category": str(diag.get("category") or ""),
+                        "error_type": type(exc).__name__,
+                    },
+                )
+                raise
+
+            usage = getattr(resp, "usage", None)
+            raw_input = getattr(usage, "input_tokens", None) if usage is not None else None
+            raw_output = getattr(usage, "output_tokens", None) if usage is not None else None
+            token_source = (
+                "provider_usage"
+                if raw_input is not None and raw_output is not None
+                else "unavailable"
+            )
+            if token_source == "provider_usage":
+                usage_seen = True
+
+            def _record_system_one(status: str, error: Optional[Exception] = None) -> None:
+                extra = {
+                    "base_url_host": _api_base_host(self.api_base),
+                    "batch_question_count": len(batch),
+                }
+                if error is not None:
+                    extra["error_type"] = type(error).__name__
+                    extra["error_category"] = str(
+                        classify_backend_error(error).get("category") or ""
+                    )
+                record_llm_call(
+                    backend="typesafe_system_one",
+                    provider=self.provider,
+                    model=used_model,
+                    role=ledger_role,
+                    input_tokens=raw_input,
+                    output_tokens=raw_output,
+                    token_source=token_source,
+                    status=status,
+                    logical_call_id=logical_call_id,
+                    batch_index=batch_index,
+                    batch_count=batch_count,
+                    question_count=len(batch),
+                    transport_attempt=1,
+                    latency_ms=int((time.monotonic() - call_started) * 1000),
+                    prompt=state,
+                    extra=extra,
+                )
+
+            try:
+                batch_counts.append(len(batch))
+                answers_obj = getattr(resp, "answers", None) or {}
+                missing = [qid for qid in batch if qid not in answers_obj]
+                if missing:
+                    raise RuntimeError(
+                        "system_one 返回缺少 qid: " + ", ".join(str(q) for q in missing[:8])
+                    )
+                for qid, ans in answers_obj.items():
+                    if qid not in batch:
+                        raise RuntimeError(f"system_one 返回了未请求的 qid: {qid}")
+                    if qid in merged:
+                        raise ValueError(f"重复 qid: {qid}")
+                    merged[qid] = self._convert_answer(ans)
+            except Exception as exc:
+                _record_system_one("invalid_response", exc)
+                raise
+
+            _record_system_one("ok")
+            try:
+                input_tokens += int(raw_input or 0)
+                output_tokens += int(raw_output or 0)
             except (TypeError, ValueError):
                 pass
 
@@ -502,6 +585,8 @@ class JevBackend(SystemOneBackend):
             "batch_question_counts": batch_counts,
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
+            "token_source": "provider_usage" if usage_seen else "unavailable",
+            "logical_call_id": logical_call_id,
         }
         # Preserve the caller's original question order for deterministic
         # aggregation downstream.

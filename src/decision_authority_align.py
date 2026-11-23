@@ -74,7 +74,7 @@ def _atomic_text(path: Path, text: str) -> None:
     tmp.replace(path)
 
 
-def _read_json(path: Path) -> Optional[dict]:
+def _authority_read_json(path: Path) -> Optional[dict]:
     try:
         value = json.loads(Path(path).read_text(encoding="utf-8"))
         return value if isinstance(value, dict) else None
@@ -82,7 +82,7 @@ def _read_json(path: Path) -> Optional[dict]:
         return None
 
 
-def _json_list(raw: Any) -> List[str]:
+def _authority_json_list(raw: Any) -> List[str]:
     if isinstance(raw, list):
         values = raw
     else:
@@ -98,7 +98,7 @@ def _json_dump(values: List[str]) -> str:
     return json.dumps(values, ensure_ascii=False)
 
 
-def _table_exists(con: sqlite3.Connection, name: str) -> bool:
+def _authority_table_exists(con: sqlite3.Connection, name: str) -> bool:
     return bool(con.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
     ).fetchone())
@@ -130,19 +130,19 @@ def _update_row(
         tuple(params + [row_id]))
 
 
-def _connect_ro(path: Path) -> sqlite3.Connection:
+def _authority_connect_ro(path: Path) -> sqlite3.Connection:
     con = sqlite3.connect(f"file:{Path(path).resolve()}?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
     return con
 
 
-def _cjk_only(value: str) -> str:
+def _authority_cjk_only(value: str) -> str:
     text = re.sub(r"（[^）]*）|\([^)]*\)", "", str(value or "")).strip()
     return text if text and re.fullmatch(r"[\u4e00-\u9fff]+", text) else ""
 
 
 def _one_char_cjk_drift(left: str, right: str) -> bool:
-    a, b = _cjk_only(left), _cjk_only(right)
+    a, b = _authority_cjk_only(left), _authority_cjk_only(right)
     return bool(
         a and b and len(a) == len(b) and a != b
         and sum(x != y for x, y in zip(a, b)) == 1
@@ -164,7 +164,7 @@ def _source_fragment_spans(text: str, source_key: str) -> List[Tuple[int, int]]:
 
 
 def _load_registry(con: sqlite3.Connection) -> Tuple[List[dict], str]:
-    if not _table_exists(con, "entity_registry"):
+    if not _authority_table_exists(con, "entity_registry"):
         return [], "entity_registry_missing"
     cols = _columns(con, "entity_registry")
     required = {"id", "canonical_name", "source_names", "variant_names",
@@ -179,13 +179,13 @@ def _load_registry(con: sqlite3.Connection) -> Tuple[List[dict], str]:
             "FROM entity_registry ORDER BY id"):
         item = dict(row)
         for field in ("source_names", "variant_names", "quarantined_names"):
-            item[field] = _json_list(item.get(field))
+            item[field] = _authority_json_list(item.get(field))
         rows.append(item)
     return rows, ""
 
 
-def _load_decisions(con: sqlite3.Connection) -> Tuple[List[dict], str]:
-    if not _table_exists(con, "decision_db"):
+def _authority_load_decisions(con: sqlite3.Connection) -> Tuple[List[dict], str]:
+    if not _authority_table_exists(con, "decision_db"):
         return [], "decision_db_missing"
     cols = _columns(con, "decision_db")
     required = {"id", "source_key", "translation", "locked"}
@@ -199,12 +199,12 @@ def _load_decisions(con: sqlite3.Connection) -> Tuple[List[dict], str]:
     return rows, ""
 
 
-def _load_tasks(path: Path) -> Tuple[List[dict], str]:
+def _authority_load_tasks(path: Path) -> Tuple[List[dict], str]:
     if not Path(path).exists():
         return [], "workflow_db_missing"
-    con = _connect_ro(path)
+    con = _authority_connect_ro(path)
     try:
-        if not _table_exists(con, "chunk_tasks"):
+        if not _authority_table_exists(con, "chunk_tasks"):
             return [], "workflow_chunk_tasks_missing"
         cols = _columns(con, "chunk_tasks")
         required = {"chunk_id", "chapter_id", "text_content", "state"}
@@ -219,7 +219,7 @@ def _load_tasks(path: Path) -> Tuple[List[dict], str]:
 
 
 def _load_pending(con: sqlite3.Connection) -> Tuple[Dict[str, dict], str]:
-    if not _table_exists(con, "pending_backtrack"):
+    if not _authority_table_exists(con, "pending_backtrack"):
         return {}, "pending_backtrack_missing"
     cols = _columns(con, "pending_backtrack")
     required = {"chunk_id", "decision_id", "source_key"}
@@ -231,7 +231,7 @@ def _load_pending(con: sqlite3.Connection) -> Tuple[Dict[str, dict], str]:
 
 
 def _load_impacts(con: sqlite3.Connection) -> Tuple[Dict[int, List[str]], str]:
-    if not _table_exists(con, "decision_impact"):
+    if not _authority_table_exists(con, "decision_impact"):
         return {}, "decision_impact_missing"
     cols = _columns(con, "decision_impact")
     required = {"decision_id", "chunk_id"}
@@ -291,7 +291,7 @@ def _candidate_repair_text(
     if state != "COMPLETED":
         row.update(status="rerun", reason="nonterminal_will_use_updated_decision")
         return row
-    final = _read_json(final_path)
+    final = _authority_read_json(final_path)
     text = str((final or {}).get("text") or "")
     if not final or not text:
         row.update(status="blocked", reason="completed_final_missing")
@@ -324,7 +324,7 @@ def _plan_decision(
 ) -> Optional[Dict[str, Any]]:
     source_key = str(decision.get("source_key") or "").strip()
     old_target = str(decision.get("translation") or "").strip()
-    if not source_key or not _cjk_only(old_target):
+    if not source_key or not _authority_cjk_only(old_target):
         return None
     if _source_tokens(source_key) and len(_source_tokens(source_key)) != 1:
         return None
@@ -344,7 +344,7 @@ def _plan_decision(
         return None
     owner = owners[0]
     canonical = str(owner.get("canonical_name") or "")
-    tokens = [token for token in canonical_tokens(canonical) if _cjk_only(token)]
+    tokens = [token for token in canonical_tokens(canonical) if _authority_cjk_only(token)]
     if not tokens:
         return None
     new_target = tokens[0]
@@ -482,14 +482,14 @@ def audit_decision_authorities(
         result["errors"].append("decision_db_missing")
         _write_authority_reports(result, jpath, mpath)
         return result
-    con = _connect_ro(db_path)
+    con = _authority_connect_ro(db_path)
     try:
         registry, registry_error = _load_registry(con)
-        decisions, decision_error = _load_decisions(con)
+        decisions, decision_error = _authority_load_decisions(con)
         pending, pending_error = _load_pending(con)
     finally:
         con.close()
-    tasks, task_error = _load_tasks(wf_path)
+    tasks, task_error = _authority_load_tasks(wf_path)
     for error in (registry_error, decision_error, pending_error, task_error):
         if error:
             result["errors"].append(error)
@@ -604,16 +604,16 @@ def apply_decision_authority_alignment(
     }
     if not apply:
         _atomic_json(jpath, result)
-        _atomic_text(mpath, _apply_markdown(result))
+        _atomic_text(mpath, _authority_apply_markdown(result))
         return result
     if not plan.get("candidates"):
         result["ok"] = not plan.get("blocked_candidates") and not result["errors"]
         _atomic_json(jpath, result)
-        _atomic_text(mpath, _apply_markdown(result))
+        _atomic_text(mpath, _authority_apply_markdown(result))
         return result
     if result["errors"] or plan.get("blocked_candidates"):
         _atomic_json(jpath, result)
-        _atomic_text(mpath, _apply_markdown(result))
+        _atomic_text(mpath, _authority_apply_markdown(result))
         return result
     backup_path = (out_dir / "decision_authority_align" /
                    str(result["run_id"]) / "decision_db.sqlite.bak")
@@ -622,7 +622,7 @@ def apply_decision_authority_alignment(
     except Exception as exc:
         result["errors"].append("backup_failed:%s:%s" % (type(exc).__name__, exc))
         _atomic_json(jpath, result)
-        _atomic_text(mpath, _apply_markdown(result))
+        _atomic_text(mpath, _authority_apply_markdown(result))
         return result
     result["backup_path"] = str(backup_path)
     result["write_attempted"] = True
@@ -652,8 +652,8 @@ def apply_decision_authority_alignment(
                 raise RuntimeError("registry_canonical_changed:%s" % rid)
             if str(registry["confidence"]) != "high" or int(registry["pending_review"] or 0):
                 raise RuntimeError("registry_owner_not_active:%s" % rid)
-            variants = _json_list(registry["variant_names"])
-            quarantined = _json_list(registry["quarantined_names"])
+            variants = _authority_json_list(registry["variant_names"])
+            quarantined = _authority_json_list(registry["quarantined_names"])
             to_quarantine = set(candidate.get("variants_to_quarantine") or [])
             new_variants = [value for value in variants
                             if value not in to_quarantine]
@@ -708,17 +708,17 @@ def apply_decision_authority_alignment(
             pass
         result["errors"].append("%s:%s" % (type(exc).__name__, exc))
         _atomic_json(jpath, result)
-        _atomic_text(mpath, _apply_markdown(result))
+        _atomic_text(mpath, _authority_apply_markdown(result))
         return result
     finally:
         con.close()
     result["ok"] = not result["errors"]
     _atomic_json(jpath, result)
-    _atomic_text(mpath, _apply_markdown(result))
+    _atomic_text(mpath, _authority_apply_markdown(result))
     return result
 
 
-def _apply_markdown(result: Dict[str, Any]) -> str:
+def _authority_apply_markdown(result: Dict[str, Any]) -> str:
     lines = ["# Decision 权威对齐（受控写入）", "",
              f"- 生成时间: {result.get('generated_at')}",
              f"- 模式: **{result.get('mode')}**",
@@ -744,7 +744,7 @@ def _apply_markdown(result: Dict[str, Any]) -> str:
 def _final_text_for_task(root: Path, task: Dict[str, Any]) -> str:
     chunk_id = str(task.get("chunk_id") or "")
     chapter = str(task.get("chapter_id") or chunk_id[:4])
-    payload = _read_json(root / "output" / chapter / f"{chunk_id}_final.json")
+    payload = _authority_read_json(root / "output" / chapter / f"{chunk_id}_final.json")
     return str((payload or {}).get("text") or "")
 
 
@@ -818,14 +818,14 @@ def audit_article_shadow_decisions(
             _atomic_json(jpath, result)
             _atomic_text(mpath, _article_alias_markdown(result))
         return result
-    con = _connect_ro(db_path)
+    con = _authority_connect_ro(db_path)
     try:
-        decisions, decision_error = _load_decisions(con)
+        decisions, decision_error = _authority_load_decisions(con)
         pending, pending_error = _load_pending(con)
         impacts, impact_error = _load_impacts(con)
     finally:
         con.close()
-    tasks, task_error = _load_tasks(wf_path)
+    tasks, task_error = _authority_load_tasks(wf_path)
     for error in (decision_error, pending_error, impact_error, task_error):
         if error:
             result["errors"].append(error)
@@ -1192,9 +1192,9 @@ def audit_locked_target_authority_repairs(
         _atomic_text(mpath, _corpus_repair_markdown(result))
         return result
 
-    ro = _connect_ro(db_path)
+    ro = _authority_connect_ro(db_path)
     try:
-        decisions_rows, decision_error = _load_decisions(ro)
+        decisions_rows, decision_error = _authority_load_decisions(ro)
         registry_rows, registry_error = _load_registry(ro)
         pending, pending_error = _load_pending(ro)
     finally:
@@ -1203,7 +1203,7 @@ def audit_locked_target_authority_repairs(
         result["errors"].append(decision_error)
     if registry_error:
         result["errors"].append(registry_error)
-    tasks, task_error = _load_tasks(wf_path)
+    tasks, task_error = _authority_load_tasks(wf_path)
     if task_error:
         result["errors"].append(task_error)
     if pending_error:

@@ -49,7 +49,7 @@ def _now_iso() -> str:
     return _dt.datetime.now().astimezone().isoformat(timespec="seconds")
 
 
-def _chapter_sort_key(chapter: str) -> Tuple[int, str]:
+def _gold_chapter_sort_key(chapter: str) -> Tuple[int, str]:
     text = str(chapter or "")
     digits = "".join(ch for ch in text if ch.isdigit())
     return (int(digits) if digits else 10 ** 9, text)
@@ -93,7 +93,7 @@ def _validated_gold(note: Dict[str, Any], chapters: Dict[str, str],
             "match_kind": hit.get("match_kind") or "",
             "match_score": hit.get("match_score"),
         })
-    gold.sort(key=lambda item: (_chapter_sort_key(item["chapter"]),
+    gold.sort(key=lambda item: (_gold_chapter_sort_key(item["chapter"]),
                                 int(item.get("offset") or 0), item["quote"]))
     return gold
 
@@ -146,7 +146,7 @@ def _select_diverse(notes: Sequence[dict], count: int) -> List[dict]:
     ordered = sorted(
         notes,
         key=lambda n: (-float(n.get("confidence") or 0.0),
-                       _chapter_sort_key((n.get("chapters") or [""])[0]),
+                       _gold_chapter_sort_key((n.get("chapters") or [""])[0]),
                        str(n.get("id") or "")),
     )
     by_chapter: Dict[str, List[dict]] = {}
@@ -155,7 +155,7 @@ def _select_diverse(notes: Sequence[dict], count: int) -> List[dict]:
         by_chapter.setdefault(primary, []).append(note)
     selected: List[dict] = []
     seen = set()
-    chapter_order = sorted(by_chapter, key=_chapter_sort_key)
+    chapter_order = sorted(by_chapter, key=_gold_chapter_sort_key)
     while len(selected) < count and chapter_order:
         progressed = False
         for chapter in list(chapter_order):
@@ -303,7 +303,7 @@ def build_query_gold_set(
         str(gold.get("chapter") or "")
         for case in cases for gold in (case.get("gold") or [])
         if gold.get("chapter")
-    }, key=_chapter_sort_key)
+    }, key=_gold_chapter_sort_key)
     result["chapter_coverage"] = case_chapters
     result["chapter_manifest"] = chapter_manifest(in_dir)
     result["profile_notes_hash"] = profile_notes_hash(profile)

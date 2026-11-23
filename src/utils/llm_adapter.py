@@ -30,10 +30,12 @@ from abc import ABC, abstractmethod
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
 import requests
 
 from src.config import config as _config
+from src.usage_ledger import record_llm_call
 
 logger = logging.getLogger("sagatrans")
 
@@ -158,8 +160,43 @@ class ContentSensitiveError(RuntimeError):
     status_code = 422
 
 
+_LOCAL_REQUEST_CONFIG_ERRORS = (
+    requests.exceptions.InvalidSchema,
+    requests.exceptions.MissingSchema,
+    requests.exceptions.URLRequired,
+    requests.exceptions.InvalidURL,
+)
+
+
+def _is_local_request_config_error(exc: BaseException) -> bool:
+    """True for request errors caused by local URL/proxy configuration.
+
+    ``requests`` raises ``InvalidSchema`` before any network I/O when a SOCKS
+    proxy is configured but PySocks is absent.  Treating that as an upstream
+    outage would retry three times and permanently demote a healthy role to
+    its fallback, so these errors must fail fast with an actionable message.
+    """
+    return isinstance(exc, _LOCAL_REQUEST_CONFIG_ERRORS)
+
+
+def _local_request_config_message(exc: BaseException) -> str:
+    """Build an operator-facing message without pretending upstream is down."""
+    detail = str(exc)
+    if "Missing dependencies for SOCKS support" in detail:
+        return (
+            "本地 HTTP 传输配置错误（非上游故障）：当前解释器缺少 SOCKS 支持"
+            f"（{sys.executable}）。请在该解释器安装 PySocks，例如 "
+            f"`{sys.executable} -m pip install 'PySocks>=1.7.1'`；"
+            "或取消 ALL_PROXY/HTTPS_PROXY 的 socks:// 配置。"
+            f" 原始错误: {detail}"
+        )
+    return f"本地 HTTP 传输配置错误（非上游故障，已停止重试）: {detail}"
+
+
 def _is_upstream_unavailable_error(exc: BaseException) -> bool:
     """Return True only for transport failures and persistent 5xx responses."""
+    if _is_local_request_config_error(exc):
+        return False
     if not isinstance(exc, requests.RequestException):
         return False
     response = getattr(exc, "response", None)
@@ -269,6 +306,7 @@ class MockLLMAdapter(LLMAdapter):
     def generate(self, prompt: str, model_name: str, max_tokens: int = 2048, temperature: float = 0.3, **kwargs) -> str:
         with self._count_lock:
             self.call_count += 1
+        started = time.monotonic()
 
         # Round 27: 先算 content 再统一 return，便于末尾记录 mock token 估算
         if "考据专家" in prompt and "典故来源" in prompt:
@@ -286,7 +324,25 @@ class MockLLMAdapter(LLMAdapter):
             content = f"[Mock Response #{self.call_count}] 模拟输出"
 
         # Round 27: mock 后端按 len//4 估算（与 Round 13 一致；mock 仅为本地测试）
-        self.record_usage(len(prompt) // 4, len(content) // 4)
+        prompt_tokens = len(prompt) // 4
+        completion_tokens = len(content) // 4
+        self.record_usage(prompt_tokens, completion_tokens)
+        record_llm_call(
+            backend="mock",
+            provider="mock",
+            model=model_name,
+            role=str(getattr(self, "_sagatrans_role", "") or ""),
+            input_tokens=prompt_tokens,
+            output_tokens=completion_tokens,
+            token_source="mock_estimate",
+            status="ok",
+            latency_ms=int((time.monotonic() - started) * 1000),
+            prompt=prompt,
+            response=content,
+            effort=kwargs.get("effort"),
+            max_tokens=max_tokens,
+            temperature=temperature,
+        )
         return content
 
     def _mock_reference_response(self) -> str:
@@ -480,7 +536,65 @@ class OpenAICompatibleAdapter(LLMAdapter):
             limiter["last"] = time.time()
         last_error = None
         upstream_unavailable = False
+        transport_attempt = 0
+        request_logged = False
+
+        def _log_usage(status: str, *, response=None, usage_payload=None,
+                       output_text=None, http_status=None,
+                       request_started=None) -> None:
+            nonlocal request_logged
+            request_logged = True
+            usage = usage_payload or {}
+            prompt_tokens = None
+            completion_tokens = None
+            total_tokens = None
+            cached_tokens = None
+            reasoning_tokens = None
+            token_source = "unavailable"
+            if usage:
+                prompt_tokens = usage.get("prompt_tokens")
+                completion_tokens = usage.get("completion_tokens")
+                total_tokens = usage.get("total_tokens")
+                if prompt_tokens is not None and completion_tokens is not None:
+                    token_source = "provider_usage"
+                prompt_details = usage.get("prompt_tokens_details") or {}
+                completion_details = usage.get("completion_tokens_details") or {}
+                if isinstance(prompt_details, dict):
+                    cached_tokens = prompt_details.get("cached_tokens")
+                if isinstance(completion_details, dict):
+                    reasoning_tokens = completion_details.get("reasoning_tokens")
+            record_llm_call(
+                backend="openai_api",
+                provider=self._get_limiter_key(self.api_base),
+                model=payload.get("model") or model_name,
+                role=str(getattr(self, "_sagatrans_role", "") or ""),
+                input_tokens=prompt_tokens,
+                output_tokens=completion_tokens,
+                total_tokens=total_tokens,
+                cached_input_tokens=cached_tokens,
+                reasoning_tokens=reasoning_tokens,
+                token_source=token_source,
+                status=status,
+                http_status=http_status if http_status is not None else getattr(response, "status_code", None),
+                latency_ms=(
+                    int((time.monotonic() - request_started) * 1000)
+                    if request_started is not None else None
+                ),
+                prompt=prompt,
+                response=output_text,
+                effort=effort,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                transport_attempt=transport_attempt,
+                extra={"api_base_host": urlparse(self.api_base).netloc},
+            )
+
         for attempt in range(self.max_retries):
+            response = None
+            usage = {}
+            request_started = time.monotonic()
+            transport_attempt += 1
+            request_logged = False
             try:
                 response = self._requests.post(
                     f"{self.api_base}/chat/completions",
@@ -501,6 +615,13 @@ class OpenAICompatibleAdapter(LLMAdapter):
                           f"（model={payload.get('model')}）→ 剥离后重试"
                           f" | body: {response.text[:160]}",
                           file=sys.stderr, flush=True)
+                    _log_usage(
+                        "http_400_unsupported_effort", response=response,
+                        http_status=400, request_started=request_started,
+                    )
+                    request_started = time.monotonic()
+                    transport_attempt += 1
+                    request_logged = False
                     response = self._requests.post(
                         f"{self.api_base}/chat/completions",
                         headers=self.headers,
@@ -518,6 +639,10 @@ class OpenAICompatibleAdapter(LLMAdapter):
                     if response.status_code == 429:
                         self._consecutive_429 += 1
                     if response.status_code != 429 or self._consecutive_429 >= 2:
+                        _log_usage(
+                            "quota_exhausted", response=response,
+                            request_started=request_started,
+                        )
                         raise QuotaExhaustedError(
                             f"HTTP {response.status_code} 配额/限流持续耗尽"
                             f"（model={payload.get('model')}）: {response.text[:160]}"
@@ -525,9 +650,17 @@ class OpenAICompatibleAdapter(LLMAdapter):
                 # 429 是限流（属于 4xx 但应重试），其他 4xx 是客户端错误；5xx 由 raise_for_status 抛出后被外层重试逻辑捕获
                 if 400 <= response.status_code < 500 and response.status_code != 429:
                     if response.status_code == 422 and _SENSITIVE_HINT_RE.search(response.text[:600]):
+                        _log_usage(
+                            "content_sensitive", response=response,
+                            request_started=request_started,
+                        )
                         raise ContentSensitiveError(
                             f"API 客户端错误 422 (content_sensitive): {response.text[:200]}"
                         )
+                    _log_usage(
+                        f"http_{response.status_code}", response=response,
+                        request_started=request_started,
+                    )
                     raise RuntimeError(f"API 客户端错误 {response.status_code}: {response.text[:200]}")
                 response.raise_for_status()
                 self._consecutive_429 = 0
@@ -573,12 +706,48 @@ class OpenAICompatibleAdapter(LLMAdapter):
                         f"模型仅输出推理、无正文（reasoning={len(reasoning)} chars）——"
                         f"疑似 thinking 耗尽 max_tokens，判定调用失败"
                     )
+                _log_usage(
+                    "ok", response=response, usage_payload=usage,
+                    output_text=content, http_status=200,
+                    request_started=request_started,
+                )
                 return content
             except RuntimeError:
+                if not request_logged:
+                    _log_usage(
+                        "invalid_response", response=response,
+                        usage_payload=usage,
+                        output_text=(response.text if response is not None else None),
+                        request_started=request_started,
+                    )
                 raise
             except Exception as e:
                 last_error = e
+                if _is_local_request_config_error(e):
+                    if not request_logged:
+                        _log_usage(
+                            "local_transport_config_error",
+                            response=response,
+                            output_text=str(e),
+                            request_started=request_started,
+                        )
+                    raise RuntimeError(_local_request_config_message(e)) from e
                 upstream_unavailable = _is_upstream_unavailable_error(e)
+                if not request_logged:
+                    if response is None:
+                        error_status = "transport_error"
+                    else:
+                        try:
+                            code = int(response.status_code)
+                        except (TypeError, ValueError):
+                            code = 0
+                        error_status = f"http_{code}" if code >= 400 else "invalid_response"
+                    _log_usage(
+                        error_status, response=response,
+                        usage_payload=usage,
+                        output_text=(response.text if response is not None else str(e)),
+                        request_started=request_started,
+                    )
                 if attempt < self.max_retries - 1:
                     wait_time = self.retry_delay * (2 ** attempt) + random.uniform(0, 1)
                     print(f"⚠️ API 调用失败 (尝试 {attempt + 1}/{self.max_retries}): {e}, {wait_time:.1f}s 后重试...")
@@ -706,30 +875,33 @@ class FallbackRoleAdapter(LLMAdapter):
 _client_instances: dict = {}
 
 
-def _build_single_client(role_cfg: Dict[str, Any]) -> LLMAdapter:
+def _build_single_client(role_cfg: Dict[str, Any], role: str = "") -> LLMAdapter:
     """构建单一角色的底层适配器（不含 fallback 包装）。"""
     backend = role_cfg.get("backend", "mock")
     if backend == "mock":
-        return MockLLMAdapter()
-    if backend in ("openai_api", "ollama", "nim", "mistral", "custom"):
+        client: LLMAdapter = MockLLMAdapter()
+    elif backend in ("openai_api", "ollama", "nim", "mistral", "custom"):
         section = _config.openai_api if hasattr(_config, "openai_api") else {}
         # P4-8: 优先读 role_cfg 内的 per-role 超时配置，回退全局 openai_api
-        return OpenAICompatibleAdapter(
+        client = OpenAICompatibleAdapter(
             api_base=role_cfg.get("api_base") or section.get("api_base", "http://127.0.0.1:1234/v1"),
             api_key=role_cfg.get("api_key") or section.get("api_key", "lm-studio"),
             max_retries=role_cfg.get("max_retries", section.get("max_retries", 3)),
             retry_delay=role_cfg.get("retry_delay", section.get("retry_delay", 2.0)),
             request_timeout=role_cfg.get("request_timeout", section.get("request_timeout", 300)),
         )
-    raise ValueError(f"不支持的 backend: {backend}")
+    else:
+        raise ValueError(f"不支持的 backend: {backend}")
+    client._sagatrans_role = str(role or "")
+    return client
 
 
-def _build_role_client(role_cfg: Dict[str, Any]) -> LLMAdapter:
+def _build_role_client(role_cfg: Dict[str, Any], role: str = "") -> LLMAdapter:
     """构建角色客户端；配置了 `fallback_role` 时套配额降级包装器（Round 129）。
 
     fallback 目标须为普通角色（自身无 fallback_role，避免链式递归）；mock 后端跳过。
     """
-    client = _build_single_client(role_cfg)
+    client = _build_single_client(role_cfg, role=role)
     fb_role = str(role_cfg.get("fallback_role") or "").strip()
     if not fb_role:
         return client
@@ -740,7 +912,7 @@ def _build_role_client(role_cfg: Dict[str, Any]) -> LLMAdapter:
         return client
     if fb_cfg.get("backend", "mock") == "mock" or fb_cfg.get("fallback_role"):
         return client
-    fb_client = _build_single_client(fb_cfg)
+    fb_client = _build_single_client(fb_cfg, role=fb_role)
     return FallbackRoleAdapter(
         primary=client,
         fallback=fb_client,
@@ -765,11 +937,11 @@ def get_llm_client(role: str) -> LLMAdapter:
             del _client_instances[k]
         role_cfg = {"backend": "mock", "default_params": {}}
         if role not in _client_instances:
-            _client_instances[role] = _build_role_client(role_cfg)
+            _client_instances[role] = _build_role_client(role_cfg, role=role)
         return _client_instances[role]
     if role not in _client_instances:
         role_cfg = _config.get_role_config(role)
-        _client_instances[role] = _build_role_client(role_cfg)
+        _client_instances[role] = _build_role_client(role_cfg, role=role)
     return _client_instances[role]
 
 

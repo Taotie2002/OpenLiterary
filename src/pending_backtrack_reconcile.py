@@ -37,7 +37,7 @@ from src.core.decision_engine import (
 
 
 TERMINAL_STATES = {"COMPLETED", "PERMANENTLY_FAILED"}
-NONTERMINAL_STATES = {
+PENDING_NONTERMINAL_STATES = {
     "PENDING", "EXTRACTING_TERMS", "TRANSLATING_RAW", "REWRITING_LITERARY",
     "AUDITING", "JUDGING", "DIRTY", "FAILED",
 }
@@ -186,7 +186,7 @@ def _name_compatible(a: str, b: str) -> bool:
     return True
 
 
-def _connect_ro(path: Path) -> sqlite3.Connection:
+def _pending_connect_ro(path: Path) -> sqlite3.Connection:
     path = Path(path)
     if not path.exists():
         raise FileNotFoundError(str(path))
@@ -195,7 +195,7 @@ def _connect_ro(path: Path) -> sqlite3.Connection:
     return con
 
 
-def _read_json(path: Path) -> Optional[dict]:
+def _pending_read_json(path: Path) -> Optional[dict]:
     try:
         value = json.loads(Path(path).read_text(encoding="utf-8"))
         return value if isinstance(value, dict) else None
@@ -217,7 +217,7 @@ def _load_term_contracts(
     cpath = Path(path) if path else Path(root) / "input" / "term_form_contracts.json"
     if not cpath.exists():
         return {}, ""
-    payload = _read_json(cpath)
+    payload = _pending_read_json(cpath)
     if not payload:
         return {}, "term_contract_artifact_unreadable"
     if int(payload.get("schema_version") or 0) != 1:
@@ -253,13 +253,13 @@ def _load_term_contracts(
     return out, ""
 
 
-def _cjk_only(text: Any) -> str:
+def _pending_cjk_only(text: Any) -> str:
     return "".join(re.findall(r"[\u4e00-\u9fff]", str(text or "")))
 
 
 def term_text_similarity(text: str, reference: str) -> float:
     """Best similarity between a reference passage and a quoted final segment."""
-    ref = _cjk_only(reference)
+    ref = _pending_cjk_only(reference)
     if not ref:
         return 0.0
     segments = re.findall(r"[“\"]([^”\"]{10,})[”\"]", str(text or ""))
@@ -267,7 +267,7 @@ def term_text_similarity(text: str, reference: str) -> float:
         segments = [str(text or "")]
     best = 0.0
     for segment in segments:
-        probe = _cjk_only(segment)
+        probe = _pending_cjk_only(segment)
         if not probe:
             continue
         best = max(best, difflib.SequenceMatcher(
@@ -275,7 +275,7 @@ def term_text_similarity(text: str, reference: str) -> float:
     return best
 
 
-def _table_exists(con: sqlite3.Connection, name: str) -> bool:
+def _pending_table_exists(con: sqlite3.Connection, name: str) -> bool:
     row = con.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
     ).fetchone()
@@ -291,7 +291,7 @@ def _registry_source_targets(
     state: Dict[str, str] = {}
     sources_by_target: Dict[str, set] = {}
     trusted_by_source: Dict[str, set] = {}
-    if not _table_exists(con, "entity_registry"):
+    if not _pending_table_exists(con, "entity_registry"):
         return by_source, state, sources_by_target, trusted_by_source
     cols = {r[1] for r in con.execute("PRAGMA table_info(entity_registry)")}
     pending_col = "pending_review" if "pending_review" in cols else "0"
@@ -336,7 +336,7 @@ def _registry_form_owners(con: sqlite3.Connection) -> Dict[str, List[dict]]:
     that Decision target, not as proof that the entity is absent.
     """
     out: Dict[str, List[dict]] = {}
-    if not _table_exists(con, "entity_registry"):
+    if not _pending_table_exists(con, "entity_registry"):
         return out
     cols = {r[1] for r in con.execute("PRAGMA table_info(entity_registry)")}
     pending_col = "pending_review" if "pending_review" in cols else "0"
@@ -381,7 +381,7 @@ def _registry_form_owners(con: sqlite3.Connection) -> Dict[str, List[dict]]:
 
 def _profile_source_keys(root: Path) -> set:
     """Return source keys explicitly covered by the profile's term hints."""
-    profile = _read_json(Path(root) / "input" / "book_profile.json") or {}
+    profile = _pending_read_json(Path(root) / "input" / "book_profile.json") or {}
     out = set()
     for hint in profile.get("translation_hints") or []:
         if not isinstance(hint, str) or "=" not in hint:
@@ -406,7 +406,7 @@ def _completed_gloss_keys(tasks: Dict[str, dict], out_dir: Path) -> set:
             continue
         final_path = (Path(out_dir) / str(task.get("chapter_id") or chunk_id[:4])
                       / f"{chunk_id}_final.json")
-        final = _read_json(final_path) or {}
+        final = _pending_read_json(final_path) or {}
         text = body_before_footnotes(final.get("text") or "")
         if not text:
             continue
@@ -794,10 +794,10 @@ def load_pending_context(
                 "pending": [], "pending_rows": 0, "tasks": {}, "decisions": {},
                 "decisions_complete": False, "chapters": {}}
 
-    dcon = _connect_ro(decision_path)
-    wcon = _connect_ro(workflow_path)
+    dcon = _pending_connect_ro(decision_path)
+    wcon = _pending_connect_ro(workflow_path)
     try:
-        if not _table_exists(dcon, "pending_backtrack"):
+        if not _pending_table_exists(dcon, "pending_backtrack"):
             pending: List[dict] = []
         else:
             pending = [dict(r) for r in dcon.execute(
@@ -952,7 +952,7 @@ def classify_pending_row(
     final_path = (context.get("output_dir") or Path(".")) / base["chapter"] / f"{chunk_id}_final.json"
     final_text = override_map.get(chunk_id)
     if final_text is None:
-        final = _read_json(final_path)
+        final = _pending_read_json(final_path)
         final_text = str(final.get("text") or "") if final else ""
     final_prose = body_before_footnotes(final_text)
     translation_core = _target_core(translation)
@@ -990,7 +990,7 @@ def classify_pending_row(
 
     if not str(final_text).strip():
         state = base["state"]
-        if state in NONTERMINAL_STATES:
+        if state in PENDING_NONTERMINAL_STATES:
             base.update(status="covered", reason="nonterminal_final_pending")
         else:
             base.update(status="blocked", reason="final_missing_or_unreadable")
@@ -1009,7 +1009,7 @@ def classify_pending_row(
             )
             return base
         state = base["state"]
-        if state in NONTERMINAL_STATES:
+        if state in PENDING_NONTERMINAL_STATES:
             base.update(
                 status="covered",
                 reason="nonterminal_article_shadow_target_pending",
@@ -1162,7 +1162,7 @@ def classify_pending_row(
         base.update(status="blocked", reason="failed_task_not_in_backtrack_path")
     elif state == "PERMANENTLY_FAILED":
         base.update(status="blocked", reason="permanently_failed_task")
-    elif state in NONTERMINAL_STATES:
+    elif state in PENDING_NONTERMINAL_STATES:
         base.update(status="covered", reason="nonterminal_task_will_consume_decisions")
     elif state == "COMPLETED":
         base.update(status="outstanding", reason="completed_final_still_misses_target")

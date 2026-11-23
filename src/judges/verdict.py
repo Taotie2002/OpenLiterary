@@ -396,13 +396,23 @@ def synthesize_verdict(
             if zone is None:
                 zone = (noul_uncertain_low, noul_uncertain_high)
             zone_low, zone_high = zone
-            if zone_low <= ans.noul <= zone_high:
+            # Round 162: entity_consistency 存在 per-entity 聚合时，不确定区必须
+            # 用聚合值判断。旧代码先用复合问题的 ans.noul 过全局 zone，若复合
+            # 答案恰好落在 zone 内会在到达下方聚合检查前 continue，从而吞掉
+            # 高置信 per-entity 违规（真实 chunk074 A/B 暴露）。
+            zone_noul = (
+                per_entity_noul
+                if qid == "entity_consistency" and per_entity_noul is not None
+                else ans.noul
+            )
+            if zone_low <= zone_noul <= zone_high:
                 # Round 62: 显式记录"不确定跳过"而非"明确 PASS"
                 skipped_dimensions.append(qid)
                 skipped_reasons[qid] = (
-                    f"uncertain_noul={ans.noul:.2f} ∈ "
+                    f"uncertain_noul={zone_noul:.2f} ∈ "
                     f"[{zone_low}, {zone_high}]"
                     + (" (per-dim)" if qid in per_dim_zones_global else " (global)")
+                    + (" (per-entity 聚合)" if qid == "entity_consistency" and per_entity_noul is not None else "")
                 )
                 continue
         if isinstance(ans, ChoiceAnswer):
