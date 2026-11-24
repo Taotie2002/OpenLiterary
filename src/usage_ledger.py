@@ -9,6 +9,7 @@ only hashes and lengths are retained.
 from __future__ import annotations
 
 import contextlib
+import builtins
 import hashlib
 import json
 import os
@@ -28,7 +29,27 @@ USAGE_LEDGER_STRICT_ENV = "SAGATRANS_USAGE_LEDGER_STRICT"
 USAGE_LEDGER_ALLOW_DETACHED_ENV = "SAGATRANS_USAGE_LEDGER_ALLOW_DETACHED"
 DEFAULT_USAGE_LEDGER_REL = Path("output") / "ledger" / "llm_calls.jsonl"
 
-_usage_context_local = threading.local()
+_USAGE_CONTEXT_STATE_ATTR = "_sagatrans_usage_context_local"
+
+
+def _shared_usage_context_local() -> threading.local:
+    """Share usage context across the scattered and generated module copies.
+
+    The generated ``src/translator_agent.py`` is a repository-mode snapshot:
+    some classes (notably the System One backends) are rebound to their
+    ``src.*`` module implementations.  Without a process-wide thread-local,
+    the monolith's ``usage_scope`` and the imported backend's
+    ``current_usage_context`` are two different objects, so a critic call loses
+    its chunk/stage/logical-call id.
+    """
+    state = getattr(builtins, _USAGE_CONTEXT_STATE_ATTR, None)
+    if not isinstance(state, threading.local):
+        state = threading.local()
+        setattr(builtins, _USAGE_CONTEXT_STATE_ATTR, state)
+    return state
+
+
+_usage_context_local = _shared_usage_context_local()
 _usage_uid_lock = threading.Lock()
 _usage_uid_counter = 0
 _USAGE_SCOPE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
@@ -53,9 +74,23 @@ def _usage_logger():
         pass
     try:
         from src.task_logging import get_active_logger as _get_logger
-        return _get_logger()
+        _logger = _get_logger()
+        if _logger is not None:
+            return _logger
     except Exception:
-        return None
+        pass
+    # Repository-mode monolith: System One backends are imported from
+    # ``src.judges.typesafe_backend`` while the active logger lives in
+    # ``src.translator_agent``.  The two module identities deliberately exist,
+    # so fall back to the monolith's process-wide logger binding.
+    for _module_name in ("src.translator_agent", "__main__"):
+        _module = sys.modules.get(_module_name)
+        if _module is None:
+            continue
+        _logger = getattr(_module, "_ACTIVE_LOGGER", None)
+        if _logger is not None:
+            return _logger
+    return None
 
 
 def _usage_env_truthy(name: str, default: bool = False) -> bool:

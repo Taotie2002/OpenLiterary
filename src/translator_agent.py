@@ -50,6 +50,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 import sqlite3
+import builtins
 import psutil
 import requests
 import threading
@@ -3370,6 +3371,18 @@ Schema 如下：
             reason = f"【来源】{ref.get('allusion_target')} | 【策略】{strategy} | 【依据】{ref.get('reason')}"
 
             if source and translation:
+                # L1 原文 attestation：source_text 必须是当前 chunk 原文中的
+                # 连续片段（空白/弯引号归一后）。模型曾把章节标题与双关
+                # 拼成 "Mr. Hyde ... Mr. Seek" 这种原文不存在的合成 key，
+                # 再因含大写词被升为 TERMINOLOGY；这种无出处硬约束会污染
+                # 全书名称统一，必须在写 Decision DB 前丢弃。
+                if not alias_attested_in_text(str(source), text_chunk):
+                    print(
+                        f"  ℹ️ [Reference Agent] 丢弃无原文出处的考据: "
+                        f"{str(source)[:80]}",
+                        file=sys.stderr,
+                    )
+                    continue
                 # 扫描全章所有包含该 source_text 的 chunk
                 all_affected = self._find_chunks_containing(source)
                 if affected_chunks:
@@ -15410,10 +15423,25 @@ def _vet_name_drift_candidates(candidates: dict, cfg: dict, cache_path: Path) ->
             cache = robust_json_loads(cache_path.read_text(encoding="utf-8"), expected_type=dict) or {}
     except Exception:
         cache = {}
+    try:
+        from src.core.decision_engine import shared_title_evidence_is_weak
+    except Exception:
+        # In the repository-mode monolith the decision-engine helper is
+        # already an inlined global, even when ``src.core.decision_engine`` is
+        # not importable from a standalone deployment.  Falling back to None
+        # here would silently disable the guard exactly in that mode.
+        shared_title_evidence_is_weak = globals().get(
+            "shared_title_evidence_is_weak"
+        )
     approved: dict = {}
     to_ask = []
     for cand, info in candidates.items():
         key = f"{cand}->{info.get('to')}"
+        # 通用敬称不是身份证据。旧缓存也可能把「寻者先生→厄特森先生」误判
+        # 为 true；机械护栏必须先于缓存和 LLM 裁决执行。
+        if shared_title_evidence_is_weak is not None and \
+                shared_title_evidence_is_weak(cand, str(info.get("to") or "")):
+            continue
         if key in cache:
             if cache[key]:
                 approved[cand] = info.get("to")
@@ -15442,7 +15470,9 @@ def _vet_name_drift_candidates(candidates: dict, cfg: dict, cache_path: Path) ->
         "「卡斯提尔/卡斯蒂亚」、组织「银月商会/银月商团」这类整词改写）。\n"
         "判 false 的情形：① 普通中文词或句子片段（尤其含「的/了/会/是」等功能字、"
         "或名字后接谓语动词）；② 指称不同对象（组织 vs 其成员/分支、家族 vs 个人、"
-        "器物 vs 使用者）；③ 两个不同的专名。\n"
+        "器物 vs 使用者）；③ 两个不同的专名；④ 两个名形只共享「先生/女士/"
+        "医生/博士/夫人/小姐」等通用敬称，敬称前的名字本身没有相同或近似的身份词。"
+        "共享敬称绝不构成同一专名的证据。\n"
         "只输出 JSON（不要解释、不要代码围栏）：\n"
         '{"results":[{"from":"<候选>","to":"<规范>","is_name_drift":true}]}\n\n'
         + "\n".join(lines)
@@ -16998,6 +17028,12 @@ _ZH_GENERIC_MODIFIERS = (
 )
 
 
+_ZH_HONORIFIC_SUFFIXES = (
+    "先生", "女士", "医生", "博士", "夫人", "小姐", "爵士",
+    "大人", "陛下", "殿下", "教授",
+)
+
+
 _NAME_SEP_CHARS = "·∙・‧-–—ー/／"
 
 
@@ -17334,6 +17370,45 @@ def _split_by_common_run(a, b):
     if len(a_stem) >= 2 and len(w_stem) >= 2:
         return a_stem, w_stem
     return None
+
+
+def _is_one_edit_variant(a, b):
+    """两个身份词是否相同或仅差一个字符（插入/删除/替换）。"""
+    if a == b:
+        return True
+    if abs(len(a) - len(b)) > 1:
+        return False
+    if len(a) == len(b):
+        return sum(x != y for x, y in zip(a, b)) <= 1
+    short, long = (a, b) if len(a) < len(b) else (b, a)
+    return any(long[:i] + long[i + 1:] == short for i in range(len(long)))
+
+
+def shared_title_evidence_is_weak(a, b):
+    """判断两个名形是否只靠通用敬称产生“相似证据”。
+
+    长公共段为「先生/医生/夫人…」这类纯敬称时，敬称前的身份词必须有
+    足够字面相似度，才可能是同一专名的音译/错字漂移。例如：
+      - 兰宁医生 / 兰尼恩医生 → 身份词差一插入字，保留候选；
+      - 寻者先生 / 厄特森先生 → 身份词无字面关系，拒绝候选。
+
+    非纯敬称的公共段（厄崔迪/阿特雷德斯）不受此函数限制。
+    """
+    run = _longest_common_run(a, b)
+    if not run or not canonical_is_title_only(run):
+        return False
+    ids_a = canonical_identity_tokens(a)
+    ids_b = canonical_identity_tokens(b)
+    if not ids_a or not ids_b:
+        return True
+    if ids_a & ids_b:
+        return False
+    stem_a = "".join(sorted(ids_a))
+    stem_b = "".join(sorted(ids_b))
+    # 兰宁/兰尼恩这类二次音译可能差两次编辑，但仍共享「兰」并保持较高
+    # 字面 Dice 相似度；寻者/厄特森则没有任何共享身份字。
+    return not (_is_one_edit_variant(stem_a, stem_b)
+                or name_char_similarity(stem_a, stem_b) >= 0.4)
 
 
 def classify_entity_variant(variant, winner):
@@ -17733,6 +17808,13 @@ def build_name_unification_maps(conn, text: str = "", preferred_forms: Optional[
                                 run = _longest_common_run(win, a)
                                 if len(run) < 2:
                                     continue
+                                # 只共享“先生/医生/夫人…”等通用敬称，且敬称前的
+                                # 身份词毫不相近时，不构成同一专名的书写漂移。
+                                # 典型污染：寻者先生→厄特森先生（共享「先生」）。
+                                # 兰宁医生/兰尼恩医生这类身份词仅差一字的真漂移
+                                # 仍可通过，不会被通用敬称护栏误杀。
+                                if shared_title_evidence_is_weak(win, a):
+                                    continue
                                 if len(run) >= len(a) and len(win) > len(a):
                                     # 整锚点连续命中 + 额外字 = 「名字后接谓语/修饰」
                                     # 的句子片段（莫希阿姆说 / 哈克南军队），非书写漂移。
@@ -17754,6 +17836,8 @@ def build_name_unification_maps(conn, text: str = "", preferred_forms: Optional[
                 if win in candidates or win in tokens or win in guards:
                     continue
                 run = _longest_common_run(win, a)
+                if shared_title_evidence_is_weak(win, a):
+                    continue
                 cnt = scan_text.count(win)
                 if not (cnt >= 2 or (cnt >= 1 and len(run) >= 3)):
                     continue
@@ -17859,6 +17943,15 @@ def apply_name_unification(text: str, maps: Dict[str, Any]) -> Tuple[str, Dict[s
                 tail = _t[len(got):]
                 if text[m.end():m.end() + len(tail)] == tail:
                     return got
+            # 目标形自带敬称，而匹配边界外的原文紧接同一敬称：
+            # 「加布里埃尔·约翰·厄特森」→「厄特森先生」时，后面的「先生」
+            # 会被原样保留，旧实现因而产出「厄特森先生先生」。让原文敬称
+            # 自然补齐，去掉 replacement 末尾的重复敬称即可。
+            for honorific in sorted(_ZH_HONORIFIC_SUFFIXES, key=len, reverse=True):
+                if (_t.endswith(honorific)
+                        and text.startswith(honorific, m.end())):
+                    _t = _t[:-len(honorific)]
+                    break
             counter["n"] += 1
             return _t
 
@@ -18814,6 +18907,9 @@ def run_final_gate(
        运行日志封存证据均可从当前磁盘复算一致
     ⑬ pending_backtrack 不变量：不存在未解释的 outstanding/blocked/orphan；
        covered/satisfied 也必须由受控路径消费
+    ⑭ LLM 使用账本：凡 critic 报告记录了 System One logical_call_id 的，
+        必须能在 append-only 账本中核到同源 token 记录（防止成本与校准
+        证据链静默断裂）
     任一为红 → ok=False（translate_book.sh 以非零退出中止 / ⛔）。
     """
     root = Path(project_root) if project_root else Path(__file__).resolve().parent.parent
@@ -19037,6 +19133,7 @@ def run_final_gate(
     _evidence_errors = []
     _calibrated_n = 0
     _multi_batch_calibrated = 0
+    _usage_diag_candidates = 0
     _critic_evidence_error = None
     try:
         from src.recalibrate import critic_evidence_state as _critic_evidence_state
@@ -19063,6 +19160,9 @@ def run_final_gate(
             continue
         _bp = str((_report or {}).get("_backend_path") or "unknown")
         _backend_counts[_bp] = _backend_counts.get(_bp, 0) + 1
+        _diag = (_report or {}).get("_backend_diagnostics") or {}
+        if str(_diag.get("logical_call_id") or "").strip():
+            _usage_diag_candidates += 1
         if _critic_evidence_state is not None:
             try:
                 _evidence = _critic_evidence_state(
@@ -19093,7 +19193,6 @@ def run_final_gate(
         if _bp in _cal_sources:
             _calibrated_n += 1
             _chapter_cal[_ch]["calibrated"] += 1
-            _diag = (_report or {}).get("_backend_diagnostics") or {}
             try:
                 if int(_diag.get("batch_count") or 0) > 1:
                     _multi_batch_calibrated += 1
@@ -19112,6 +19211,51 @@ def run_final_gate(
         ch: (v["calibrated"] / v["total"] if v["total"] else 0.0)
         for ch, v in sorted(_chapter_cal.items())
     }
+
+    # ⑭ 成本账本同源性：System One 报告一旦带有 logical_call_id，就必须在
+    # append-only 账本中存在同 id 的 provider_usage 记录。该检查不替代译审
+    # 质量判定，只保证“零人工审核”下不会有整本成本与调用证据静默丢失。
+    _usage_enforce = bool(gate_cfg.get("enforce_usage_ledger", True))
+    if _usage_diag_candidates:
+        try:
+            from src.usage_ledger import reconcile_usage_ledger as _reconcile_usage
+            _usage_rec = _reconcile_usage(root=root, require_critic=True)
+            _usage_summary = {
+                "ok": bool(_usage_rec.get("ok")),
+                "provider_calls": int(_usage_rec.get("provider_usage_calls") or 0),
+                "critic_covered": int(_usage_rec.get("critic_covered") or 0),
+                "critic_reports": int(_usage_rec.get("critic_reports") or 0),
+                "warning_count": int(_usage_rec.get("warning_count") or 0),
+                "failures": list(_usage_rec.get("failures") or [])[:5],
+                "warnings": list(_usage_rec.get("warnings") or [])[:5],
+            }
+            stats["usage_ledger"] = _usage_summary
+            if not _usage_rec.get("ok"):
+                _msg = (
+                    "⑭ LLM 使用账本未闭环: "
+                    f"critic 覆盖 {_usage_summary['critic_covered']}/"
+                    f"{_usage_summary['critic_reports']}, "
+                    f"provider_calls={_usage_summary['provider_calls']}, "
+                    f"warnings={_usage_summary['warning_count']}"
+                )
+                _detail = "; ".join(_usage_summary["failures"])[:600]
+                if _detail:
+                    _msg += f" ({_detail})"
+                if _usage_enforce:
+                    failures.append(_msg)
+                else:
+                    warnings.append(_msg + "（config 显式豁免 enforce_usage_ledger=false）")
+            elif _usage_summary["warning_count"]:
+                warnings.append(
+                    f"⑭ LLM 使用账本有 {_usage_summary['warning_count']} 条非阻断告警")
+        except Exception as _usage_exc:
+            stats["usage_ledger"] = {"error": str(_usage_exc)}
+            _msg = f"⑭ LLM 使用账本核验异常: {_usage_exc}"
+            if _usage_enforce:
+                failures.append(_msg)
+            else:
+                warnings.append(_msg + "（config 显式豁免 enforce_usage_ledger=false）")
+
     if task_ids:
         # These are byte-level evidence invariants, not calibration policy.
         # They must remain active even when min_calibrated_ratio=0 or the ratio
@@ -19437,6 +19581,14 @@ def run_final_gate(
               f"blocking={_pb_stats.get('blocking', 0)}")
     else:
         print(f"  ⑬ 回溯队列: 不可用 ({_pb_stats.get('reason') or 'unknown'})")
+    _ul_stats = stats.get("usage_ledger") or {}
+    if _ul_stats.get("error"):
+        print(f"  ⑭ 使用账本: 异常 {_ul_stats['error']}")
+    elif _ul_stats:
+        print(f"  ⑭ 使用账本: critic={_ul_stats.get('critic_covered', 0)}/"
+              f"{_ul_stats.get('critic_reports', 0)}, "
+              f"provider_calls={_ul_stats.get('provider_calls', 0)}, "
+              f"warnings={_ul_stats.get('warning_count', 0)}")
     for f in failures:
         print(f"  ❌ {f}")
     if result["ok"]:
@@ -20405,7 +20557,8 @@ _FRONTMATTER_LINE_RE = re.compile(
 
 _FRONTMATTER_RESIDUE_RES = [
     ("Gutenberg 英文残留", re.compile(r'The Project Gutenberg eBook')),
-    ("Gutenberg 中文残留", re.compile(r'古腾堡')),
+    ("Gutenberg 中文残留", re.compile(
+        r'(?m)^[ \t]*#?[ \t]*古腾堡计划(?:电子书)?[ \t]*(?:\r?$|\n)')),
     ("版本行残留", re.compile(r'MILLENNIUM FULCRUM|千[禧年]*年支点版')),
     ("标题粘连残留", re.compile(r'ofAlice')),
     ("章节标题缺空格", re.compile(r'CHAPTER\s+[IVXLCDM]+\.(?=[A-Z])')),
@@ -21097,15 +21250,19 @@ def _split_h1_sections(text: str):
 
 
 def chapter_heading(project_root, chapter_id: str, style: str = None) -> str:
-    """merge 层章节标题。默认 config.book.chapter_titles（bilingual）。
+    """merge 层章节标题。默认 config.book.chapter_titles（auto）。
 
+    auto:      编号章节有中文标题时用双语；命名标题无可靠中文标题时保留原文 H1
     bilingual: "第一章 掉进兔子洞（Down the Rabbit-Hole）"
     zh:        "第一章 掉进兔子洞"
     keep:      input/<ch>.md 原始 H1（清理 Gutenberg 前缀）
     """
     root = Path(project_root)
     if style is None:
-        style = str(_book_style_config().get("chapter_titles", "bilingual"))
+        cfg = _book_config_for_root(root)
+        if not cfg:
+            cfg = _book_style_config()
+        style = str(cfg.get("chapter_titles", "auto"))
     orig = ""
     md = root / "input" / f"{chapter_id}.md"
     if md.exists():
@@ -21133,6 +21290,8 @@ def chapter_heading(project_root, chapter_id: str, style: str = None) -> str:
                 zh = re.sub(r'\[\^[^\]]+\]', '', m.group(1)).strip()
                 zh = zh.rstrip('。．.')
                 break
+    if style == "auto":
+        style = "bilingual" if zh else "keep"
     if style == "keep":
         return orig_clean or chapter_id
     if style == "zh":
@@ -21234,11 +21393,48 @@ def lint_book(project_root=None, output_dir=None, merged_path=None) -> dict:
             n = len(pat.findall(mtext))
             if n:
                 failures.append(f"merged: {name} {n} 处")
-        style = str(_book_style_config().get("chapter_titles", "bilingual"))
+        style = str((_book_config_for_root(root) or _book_style_config())
+                    .get("chapter_titles", "auto"))
         headings = [ln.strip() for ln in mtext.split('\n') if ln.startswith('# ')]
         stats["headings"] = len(headings)
-        if style in ("bilingual", "zh"):
-            for h in headings[1:]:
+        chapter_ids = [
+            p.stem for p in sorted((root / "input").glob("ch*.md"),
+                                   key=_natural_name_key)]
+        expected_headings = []
+        actual_headings = headings[1:]
+        if chapter_ids:
+            expected_headings = [
+                chapter_heading(root, cid, style=style) for cid in chapter_ids]
+            # merge 可能写书名 H1，也可能直接从第一章开始；按数量选择
+            # 偏移，不能无条件丢掉第一个 H1（否则 ch01 会漏检）。
+            if len(headings) == len(expected_headings):
+                actual_headings = headings
+            elif len(headings) == len(expected_headings) + 1:
+                actual_headings = headings[1:]
+        if style == "auto" and expected_headings:
+            if len(actual_headings) != len(expected_headings):
+                failures.append(
+                    f"merged: auto 章节标题数不符（期望 {len(expected_headings)}，"
+                    f"实际 {len(actual_headings)}）")
+            else:
+                for got, exp in zip(actual_headings, expected_headings):
+                    if got != f"# {exp}":
+                        failures.append(
+                            f"merged: 章节标题与逐章期望不符: {got[:40]} != # {exp[:40]}")
+            fallback_ids = [
+                cid for cid, exp in zip(chapter_ids, expected_headings)
+                if not _HEADING_STYLE_RE.match(f"# {exp}")]
+            if fallback_ids:
+                shown = ",".join(fallback_ids[:8])
+                more = f" 等 {len(fallback_ids)} 章" if len(fallback_ids) > 8 else ""
+                warnings.append(
+                    f"merged: auto 命名标题无可靠中译，保留源 H1（{shown}{more}）")
+        elif style in ("bilingual", "zh") or style == "auto":
+            if expected_headings and len(actual_headings) != len(expected_headings):
+                failures.append(
+                    f"merged: 章节标题数不符（期望 {len(expected_headings)}，"
+                    f"实际 {len(actual_headings)}）")
+            for h in actual_headings:
                 if not _HEADING_STYLE_RE.match(h):
                     failures.append(f"merged: 章节标题不符合制式({style}): {h[:40]}")
         for h in headings:
@@ -21873,6 +22069,7 @@ def postprocess_chunk_text(text: str, chapter_id: str, chunk_idx: int) -> str:
     """merge 前处理：剥离页眉/版本行残留 + chunk 内嵌章节标题行。"""
     out = []
     leading_heading_block = True
+    leading_titles = set()
     for line in text.split('\n'):
         s = line.strip()
         if _FRONTMATTER_LINE_RE.match(s):
@@ -21888,6 +22085,13 @@ def postprocess_chunk_text(text: str, chapter_id: str, chunk_idx: int) -> str:
                 out.append(line)
                 continue
             if s.startswith('# '):
+                leading_titles.add(s[2:].strip())
+                continue
+            # 首个 H1 常被译者复制成无 # 的标题行或 H2；同一标题在
+            # 正文开始前只保留 merge 层生成的那一个 H1。
+            m = re.match(r'^##\s+(.+?)\s*$', s)
+            candidate = m.group(1).strip() if m else s
+            if candidate in leading_titles:
                 continue
             leading_heading_block = False
         out.append(line)
@@ -22426,7 +22630,27 @@ USAGE_LEDGER_STRICT_ENV = "SAGATRANS_USAGE_LEDGER_STRICT"
 USAGE_LEDGER_ALLOW_DETACHED_ENV = "SAGATRANS_USAGE_LEDGER_ALLOW_DETACHED"
 DEFAULT_USAGE_LEDGER_REL = Path("output") / "ledger" / "llm_calls.jsonl"
 
-_usage_context_local = threading.local()
+_USAGE_CONTEXT_STATE_ATTR = "_sagatrans_usage_context_local"
+
+
+def _shared_usage_context_local() -> threading.local:
+    """Share usage context across the scattered and generated module copies.
+
+    The generated ``src/translator_agent.py`` is a repository-mode snapshot:
+    some classes (notably the System One backends) are rebound to their
+    ``src.*`` module implementations.  Without a process-wide thread-local,
+    the monolith's ``usage_scope`` and the imported backend's
+    ``current_usage_context`` are two different objects, so a critic call loses
+    its chunk/stage/logical-call id.
+    """
+    state = getattr(builtins, _USAGE_CONTEXT_STATE_ATTR, None)
+    if not isinstance(state, threading.local):
+        state = threading.local()
+        setattr(builtins, _USAGE_CONTEXT_STATE_ATTR, state)
+    return state
+
+
+_usage_context_local = _shared_usage_context_local()
 _usage_uid_lock = threading.Lock()
 _usage_uid_counter = 0
 _USAGE_SCOPE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
@@ -22451,9 +22675,23 @@ def _usage_logger():
         pass
     try:
         from src.task_logging import get_active_logger as _get_logger
-        return _get_logger()
+        _logger = _get_logger()
+        if _logger is not None:
+            return _logger
     except Exception:
-        return None
+        pass
+    # Repository-mode monolith: System One backends are imported from
+    # ``src.judges.typesafe_backend`` while the active logger lives in
+    # ``src.translator_agent``.  The two module identities deliberately exist,
+    # so fall back to the monolith's process-wide logger binding.
+    for _module_name in ("src.translator_agent", "__main__"):
+        _module = sys.modules.get(_module_name)
+        if _module is None:
+            continue
+        _logger = getattr(_module, "_ACTIVE_LOGGER", None)
+        if _logger is not None:
+            return _logger
+    return None
 
 
 def _usage_env_truthy(name: str, default: bool = False) -> bool:
@@ -42889,6 +43127,8 @@ _INVISIBLE_RE = re.compile('[\u200b\u200c\u200d\ufeff]')
 _CONTROL_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]')
 _HTML_TAG_RE = re.compile(r'</?[A-Za-z][^>\n]{0,120}>')
 _DUP_PUNCT_RE = re.compile(r'([，。；：、])\1+')
+_DUP_HONORIFIC_RE = re.compile(
+    r'(先生|女士|医生|博士|夫人|小姐|爵士|大人|陛下|殿下|教授)\1+')
 _REPEAT_EMPHASIS_RE = re.compile(r'([？！])\1+')
 _SPACE_BEFORE_PUNCT_RE = re.compile(r'[ \t]+[，。；：、？！]')
 _HALF_PUNCT_RE = re.compile(r'(?<=[\u4e00-\u9fff])[;:!?,](?=[\u4e00-\u9fff\s]|$)')
@@ -43008,6 +43248,12 @@ def _scan_text(text: str, input_lengths: Optional[Dict[str, int]] = None) -> Lis
             issues, rule="duplicate_punctuation", severity="blocking",
             message="连续重复标点", chapter=chapter, line=line,
             excerpt=_excerpt(lines[line - 1]))
+    for match in _DUP_HONORIFIC_RE.finditer(text):
+        chapter, line = chapter_at(match.start())
+        _add_issue(
+            issues, rule="duplicate_honorific", severity="blocking",
+            message="姓名后缀敬称连续重复", chapter=chapter, line=line,
+            excerpt=_excerpt(lines[line - 1]), fixable=True)
     for match in _REPEAT_EMPHASIS_RE.finditer(text):
         chapter, line = chapter_at(match.start())
         _add_issue(
@@ -43170,6 +43416,10 @@ def _apply_safe(text: str) -> Tuple[str, List[dict]]:
         if count:
             fixed.append({"rule": rule, "line": 0, "action": action,
                           "count": count})
+    new_text, count = _DUP_HONORIFIC_RE.subn(r'\1', new_text)
+    if count:
+        fixed.append({"rule": "duplicate_honorific", "line": 0,
+                      "action": "collapsed", "count": count})
     return new_text, fixed
 
 
@@ -43346,6 +43596,33 @@ _BR_FAUFRELUCHES_NOTE = (
 )
 _BR_GOM_WRONG_MARKERS = (
     "弗雷曼传说", "弗雷曼的传说", "禁忌体系", "沙虫", "沙虫之牙",
+)
+
+# A duplicated honorific is mechanically invalid Chinese and can be produced by
+# name unification when the replacement already ends in the same suffix found
+# immediately after the matched source form.  Collapsing it does not change the
+# sentence's identity, so it is safe even without a work-specific rule.
+_BR_REPEATED_HONORIFIC_RE = re.compile(
+    r"(先生|女士|医生|博士|夫人|小姐|爵士|大人|陛下|殿下|教授)\1+")
+
+# Source-anchored contextual name repairs for a name whose correct referent is
+# determined by the English sentence, not by a global canonical form.  A bare
+# find/replace would be unsafe: the same Chinese name occurs in legitimate
+# places in these chunks.  Each entry binds one exact Chinese phrase to an
+# English source anchor and is never applied when that anchor is absent.
+_BR_SOURCE_ANCHORED_PHRASE_RULES: Tuple[
+    Tuple[str, str, Tuple[str, ...]], ...
+] = (
+    ("他对厄特森先生的无知", "他对海德先生的无知",
+     ("his ignorance of Mr. Hyde",)),
+    ("他对厄特森先生的了解", "他对海德先生的了解",
+     ("it was his knowledge",)),
+    ("真正的厄特森先生面貌", "真正的海德先生面貌",
+     ("the real Mr. Hyde",)),
+    # Hyde/hide and Seek/seek form a deliberate pun.  "寻者先生" is the
+    # correct contextual rendering and must not be normalized to Utterson.
+    ("那我就是厄特森先生", "那我就是寻者先生",
+     ("I shall be Mr. Seek",)),
 )
 
 # These are not contextual titles or free translation choices.  They are
@@ -44082,6 +44359,88 @@ def _br_source_term_count(source: str, term: str) -> int:
     return len(re.findall(pattern, source, re.IGNORECASE))
 
 
+def _br_source_anchor_present(source: str, anchor: str) -> bool:
+    """Whitespace/case-insensitive English source attestation."""
+    normalized_source = re.sub(r"\s+", " ", source or "").casefold()
+    normalized_anchor = re.sub(r"\s+", " ", anchor or "").casefold()
+    return bool(normalized_anchor and normalized_anchor in normalized_source)
+
+
+def _br_plan_repeated_honorific(
+    text: str, source: str,
+) -> Tuple[str, List[Dict[str, Any]]]:
+    """Collapse mechanically duplicated Chinese honorifics.
+
+    Requiring a non-empty source slice keeps this inside the repair pipeline's
+    evidence discipline, although the duplication itself is already objective.
+    """
+    if not text or not source.strip():
+        return text, []
+    matches = list(_BR_REPEATED_HONORIFIC_RE.finditer(text))
+    if not matches:
+        return text, []
+    working, count = _BR_REPEATED_HONORIFIC_RE.subn(r"\1", text)
+    if not count:
+        return text, []
+    first = matches[0]
+    return working, [{
+        "rule": "repeated_honorific_collapse",
+        "from": first.group(0),
+        "to": first.group(1),
+        "count": count,
+        "context": _br_excerpt(
+            text[max(0, first.start() - 40):min(len(text), first.end() + 60)]),
+        "evidence": {
+            "source_supported": True,
+            "reason": "adjacent duplicate honorific is mechanically invalid",
+        },
+    }]
+
+
+def _br_plan_source_anchored_contextual_names(
+    text: str, source: str,
+) -> Tuple[str, List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Repair contextual person references only when the source sentence proves it.
+
+    Unlike ``_BR_CANONICAL_ALIAS_RULES``, these mappings are intentionally
+    phrase-local.  The same wrong surface may be legitimate elsewhere in the
+    same chunk, so a global alias replacement would overreach.
+    """
+    if not text or not source:
+        return text, [], []
+    working = text
+    changes: List[Dict[str, Any]] = []
+    blocking: List[Dict[str, Any]] = []
+    for wrong, right, anchors in _BR_SOURCE_ANCHORED_PHRASE_RULES:
+        count = working.count(wrong)
+        if not count:
+            continue
+        if not all(_br_source_anchor_present(source, anchor) for anchor in anchors):
+            continue
+        if count != 1:
+            blocking.append({
+                "kind": "source_anchored_name_repair_ambiguous",
+                "severity": "high",
+                "detail": f"{wrong!r} occurs {count} times; source anchor matches but occurrence is ambiguous",
+            })
+            continue
+        first = working.find(wrong)
+        working = working.replace(wrong, right, 1)
+        changes.append({
+            "rule": "source_anchored_contextual_name_repair",
+            "from": wrong,
+            "to": right,
+            "count": 1,
+            "context": _br_excerpt(
+                text[max(0, first - 50):min(len(text), first + len(wrong) + 80)]),
+            "evidence": {
+                "source_anchors": list(anchors),
+                "source_supported": True,
+            },
+        })
+    return working, changes, blocking
+
+
 def _br_plan_canonical_aliases(
     text: str, source: str,
 ) -> Tuple[str, List[Dict[str, Any]]]:
@@ -44391,6 +44750,15 @@ def _br_plan_text(
     working = final
     changes: List[Dict[str, Any]] = []
     blocking: List[Dict[str, Any]] = []
+
+    working, honorific_changes = _br_plan_repeated_honorific(
+        working, source=source)
+    changes.extend(honorific_changes)
+
+    working, contextual_changes, contextual_blocking = (
+        _br_plan_source_anchored_contextual_names(working, source=source))
+    changes.extend(contextual_changes)
+    blocking.extend(contextual_blocking)
 
     working, note_changes = _br_plan_note_repairs(working)
     changes.extend(note_changes)
@@ -47367,6 +47735,8 @@ _SRC_SUBMODULES = {
         # Round 134: 名称统一（pair 判定 / 映射生成 / 正文应用）
         "classify_entity_variant", "build_name_unification_maps",
         "apply_name_unification", "_r134_registry_rows",
+        "_ZH_HONORIFIC_SUFFIXES", "_is_one_edit_variant",
+        "shared_title_evidence_is_weak",
     ],
     "src.agents.reference_agent": ["ReferenceAgent"],
     "src.agents.rewriter_agent": ["LiteraryRewriterAgent"],

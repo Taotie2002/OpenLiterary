@@ -496,10 +496,25 @@ def _vet_name_drift_candidates(candidates: dict, cfg: dict, cache_path: Path) ->
             cache = robust_json_loads(cache_path.read_text(encoding="utf-8"), expected_type=dict) or {}
     except Exception:
         cache = {}
+    try:
+        from src.core.decision_engine import shared_title_evidence_is_weak
+    except Exception:
+        # In the repository-mode monolith the decision-engine helper is
+        # already an inlined global, even when ``src.core.decision_engine`` is
+        # not importable from a standalone deployment.  Falling back to None
+        # here would silently disable the guard exactly in that mode.
+        shared_title_evidence_is_weak = globals().get(
+            "shared_title_evidence_is_weak"
+        )
     approved: dict = {}
     to_ask = []
     for cand, info in candidates.items():
         key = f"{cand}->{info.get('to')}"
+        # 通用敬称不是身份证据。旧缓存也可能把「寻者先生→厄特森先生」误判
+        # 为 true；机械护栏必须先于缓存和 LLM 裁决执行。
+        if shared_title_evidence_is_weak is not None and \
+                shared_title_evidence_is_weak(cand, str(info.get("to") or "")):
+            continue
         if key in cache:
             if cache[key]:
                 approved[cand] = info.get("to")
@@ -528,7 +543,9 @@ def _vet_name_drift_candidates(candidates: dict, cfg: dict, cache_path: Path) ->
         "「卡斯提尔/卡斯蒂亚」、组织「银月商会/银月商团」这类整词改写）。\n"
         "判 false 的情形：① 普通中文词或句子片段（尤其含「的/了/会/是」等功能字、"
         "或名字后接谓语动词）；② 指称不同对象（组织 vs 其成员/分支、家族 vs 个人、"
-        "器物 vs 使用者）；③ 两个不同的专名。\n"
+        "器物 vs 使用者）；③ 两个不同的专名；④ 两个名形只共享「先生/女士/"
+        "医生/博士/夫人/小姐」等通用敬称，敬称前的名字本身没有相同或近似的身份词。"
+        "共享敬称绝不构成同一专名的证据。\n"
         "只输出 JSON（不要解释、不要代码围栏）：\n"
         '{"results":[{"from":"<候选>","to":"<规范>","is_name_drift":true}]}\n\n'
         + "\n".join(lines)

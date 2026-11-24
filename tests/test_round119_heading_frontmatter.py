@@ -17,14 +17,19 @@ from pathlib import Path
 
 import yaml
 
-from src.book_lint import chapter_heading, postprocess_chunk_text, sup_run_to_int
+from src.book_lint import (
+    chapter_heading,
+    lint_book,
+    postprocess_chunk_text,
+    sup_run_to_int,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 
 
 def _configured_style() -> str:
     data = yaml.safe_load((ROOT / "config.yaml").read_text(encoding="utf-8")) or {}
-    return (data.get("book") or {}).get("chapter_titles", "bilingual")
+    return (data.get("book") or {}).get("chapter_titles", "auto")
 
 
 # ── 1. postprocess_chunk_text ────────────────────────────────────────
@@ -70,6 +75,13 @@ def test_postprocess_strips_leading_unnumbered_h1_block():
     assert "# 第一部" not in out
     assert "# 沙丘" not in out
     assert "正文从引文之后开始。" in out
+
+
+def test_postprocess_strips_duplicate_title_line_after_leading_h1():
+    src_text = "# 门的故事\n\n门的故事\n\n## 门的故事\n\n正文开始。\n"
+    out = postprocess_chunk_text(src_text, "ch02", 0)
+    assert out.count("门的故事") == 0
+    assert "正文开始。" in out
 
 
 def test_sup_run_to_int():
@@ -119,6 +131,59 @@ def test_chapter_heading_gutenberg_prefix_and_fallbacks(tmp_path):
 
     assert chapter_heading(tmp_path, "ch99", style="bilingual") == "ch99"
     assert chapter_heading(tmp_path, "ch99", style="keep") == "ch99"
+
+
+def test_chapter_heading_auto_named_title_keeps_source(tmp_path):
+    _mk_chapter(tmp_path, "ch01", "# Story of the Door",
+                "# 门的故事\n\n正文。\n")
+    assert chapter_heading(tmp_path, "ch01", style="auto") == "Story of the Door"
+
+
+def test_chapter_heading_auto_numbered_title_bilingual(tmp_path):
+    _mk_chapter(tmp_path, "ch01", "# CHAPTER I. Down the Rabbit-Hole",
+                "# 第一章 掉进兔子洞\n\n正文。\n")
+    assert chapter_heading(tmp_path, "ch01", style="auto") == \
+        "第一章 掉进兔子洞（Down the Rabbit-Hole）"
+
+
+def test_lint_auto_accepts_named_title_fallback_and_gutenberg_prose(tmp_path):
+    (tmp_path / "config.yaml").write_text(
+        "book:\n  chapter_titles: auto\n", encoding="utf-8")
+    _mk_chapter(tmp_path, "ch01", "# Story of the Door",
+                "# 门的故事\n\n正文。\n")
+    merged = tmp_path / "output" / "merged.md"
+    merged.write_text(
+        "# 测试书名\n\n# Story of the Door\n\n"
+        "本特定电子书基于古腾堡计划的一份转录文本。\n",
+        encoding="utf-8")
+    res = lint_book(tmp_path, merged_path=merged)
+    assert res["ok"] is True, res["failures"]
+    assert any("命名标题无可靠中译" in w for w in res["warnings"])
+
+
+def test_lint_auto_accepts_when_merged_starts_with_chapter_h1(tmp_path):
+    (tmp_path / "config.yaml").write_text(
+        "book:\n  chapter_titles: auto\n", encoding="utf-8")
+    _mk_chapter(tmp_path, "ch01", "# Story of the Door",
+                "# 门的故事\n\n正文。\n")
+    merged = tmp_path / "output" / "merged.md"
+    merged.write_text(
+        "# Story of the Door\n\n正文。\n", encoding="utf-8")
+    res = lint_book(tmp_path, merged_path=merged)
+    assert res["ok"] is True, res["failures"]
+
+
+def test_lint_bilingual_named_title_remains_strict(tmp_path):
+    (tmp_path / "config.yaml").write_text(
+        "book:\n  chapter_titles: bilingual\n", encoding="utf-8")
+    _mk_chapter(tmp_path, "ch01", "# Story of the Door",
+                "# 门的故事\n\n正文。\n")
+    merged = tmp_path / "output" / "merged.md"
+    merged.write_text(
+        "# 测试书名\n\n# Story of the Door\n\n正文。\n", encoding="utf-8")
+    res = lint_book(tmp_path, merged_path=merged)
+    assert res["ok"] is False
+    assert any("章节标题不符合制式(bilingual)" in f for f in res["failures"])
 
 
 def test_chapter_heading_prefers_first_chunk(tmp_path):

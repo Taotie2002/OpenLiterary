@@ -74,7 +74,9 @@ def test_guard_d9_dangling_wired():
     bl = _read('src/book_lint.py')
     assert '_DANGLING_RE' in bl
     start = bl.index('def lint_book(')
-    assert '_DANGLING_RE' in bl[start:start + 4000], 'D9 检测须用于 lint_book 正文'
+    end = bl.find('\ndef ', start + 1)
+    body = bl[start:end if end != -1 else None]
+    assert '_DANGLING_RE' in body, 'D9 检测须用于 lint_book 正文'
 
 
 def test_guard_d10_backup_wired():

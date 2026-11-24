@@ -103,6 +103,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 import sqlite3
+import builtins
 import psutil
 import requests
 import threading
@@ -1208,6 +1209,8 @@ _SRC_SUBMODULES = {
         # Round 134: 名称统一（pair 判定 / 映射生成 / 正文应用）
         "classify_entity_variant", "build_name_unification_maps",
         "apply_name_unification", "_r134_registry_rows",
+        "_ZH_HONORIFIC_SUFFIXES", "_is_one_edit_variant",
+        "shared_title_evidence_is_weak",
     ],
     "src.agents.reference_agent": ["ReferenceAgent"],
     "src.agents.rewriter_agent": ["LiteraryRewriterAgent"],
@@ -1508,7 +1511,8 @@ def build_section_13() -> str:
             "_en_role_base", "_EN_NON_NAME_COMMON_WORDS",
             # Round 134: 同人归一 / 音译漂移全链路（通用机制，无作品专名）
             "_EN_ROLE_WORDS", "_EN_RELATION_WORDS", "_EN_GENERIC_MODIFIERS", "_EN_DETERMINERS",
-            "_ZH_ROLE_WORDS", "_ZH_GENERIC_MODIFIERS", "_NAME_SEP_CHARS", "_NAME_SEP_RE",
+            "_ZH_ROLE_WORDS", "_ZH_GENERIC_MODIFIERS", "_ZH_HONORIFIC_SUFFIXES",
+            "_NAME_SEP_CHARS", "_NAME_SEP_RE",
             # Round 136: 分量级一致性护栏（语境指称保护）
             "_ZH_REFERENCE_WORDS", "_is_context_reference_word",
             # Round 137: 长公共段漂移扫描（非人名一致性扩展）
@@ -1519,7 +1523,8 @@ def build_section_13() -> str:
             "source_name_generic_keys", "generic_key_is_plain",
             "canonical_is_title_only", "canonical_tokens", "canonical_tokens_with_spans",
             "_lcs_len", "name_char_similarity", "_align_variant_tokens",
-            "_longest_common_run", "_split_by_common_run",
+            "_longest_common_run", "_split_by_common_run", "_is_one_edit_variant",
+            "shared_title_evidence_is_weak",
             "classify_entity_variant", "build_name_unification_maps", "apply_name_unification",
         ]),
         ("agents/critic_agent.py", [

@@ -11,7 +11,7 @@ SagaTrans 把长篇小说翻译实现为一条**有状态、可审计、可回�
 ```text
 切分 → 风格剖面 → 直译 → 文学润色 → 多维审计 → 校准裁决
      → 决策回溯 → 全书收敛 → 终检修复 → 合并
-     → 注释/机械收口 → QA 重建 → lint → 十三项交付门禁 → 可选 EPUB3
+     → 注释/机械收口 → QA 重建 → lint → 十四项交付门禁 → 可选 EPUB3
 ```
 
 本项目面向的是“**零人工值守下的高质量候选稿**”，不是“无人值守的文学定稿”。代码负责守住事实、证据、状态和交付不变量；文学判断仍需要读者。
@@ -54,7 +54,7 @@ cp .env.example .env
 SAGATRANS_PYTHON=/path/to/python ./scripts/translate_book.sh book.epub
 ```
 
-### 0.1 本版重点（Round 159–163）
+### 0.1 本版重点（Round 159–164）
 
 | 轮次 | 解决的问题 | 结果 |
 | --- | --- | --- |
@@ -63,6 +63,7 @@ SAGATRANS_PYTHON=/path/to/python ./scripts/translate_book.sh book.epub
 | 161 | `cost_summary` 只反映单进程，无法回答全书真实 token 成本 | 新增 append-only `output/ledger/llm_calls.jsonl`，按真实请求记账并可逐 chunk 对账 |
 | 162 | 每个实体都向 System One 提问，token 主要由重复问题数驱动 | `entity_question_mode: hybrid`：本地已命中的实体不再提问，只复核未命中实体；实测问题数下降 46%–73%，判定保持一致 |
 | 163 | SOCKS 代理缺少 `PySocks` 时被误判为上游故障，并触发角色永久降级 | 本地传输配置错误 fail-fast；依赖显式声明；一键脚本 preflight 检查 SOCKS 依赖 |
+| 164 | System One 调用在散装/单体双模块身份下可能绕过账本；最后一轮修复后缺少新的交付门禁证据 | 统一 usage 上下文与 active logger，gate 新增 ⑭ 账本 fail-closed；修复 standalone 敬称护栏和 pytest 误收集真实 API 探针 |
 
 ---
 
@@ -90,7 +91,7 @@ SagaTrans 的基本回答是：
 | 判断应当是制品，而不是隐式 prompt 状态 | 全书注记写入 `book_profile.json`，经 L1/L2 验证后供图谱与检索使用 |
 | 全局理解不应阻塞局部执行 | 判断层、图谱、查询 fail-open；无效注记丢弃或降级，不阻塞正文 |
 | 不确定性必须可恢复 | 每个 chunk 有版本、备份、merit 比较、DIRTY 队列、PF 复活预算和救援账本 |
-| 交付不能依赖“看起来完成” | 十三项确定性 gate 检查状态、产物、校准、fallback、机械排错、链接证据与回溯队列 |
+| 交付不能依赖“看起来完成” | 十四项确定性 gate 检查状态、产物、校准、fallback、机械排错、链接证据、回溯队列与用量账本 |
 
 ---
 
@@ -250,7 +251,7 @@ merge ────────────────────────�
 notes-normalize → proofread → qa-report → lint
       │
       ▼
-gate（①–⑬ fail-closed） ──► 可选 editor_review / EPUB3
+gate（①–⑭ fail-closed） ──► 可选 editor_review / EPUB3
 ```
 
 `editor_review`、`story-graph-query` 和 `setup-payoff-audit` 是研究/审读旁路，不在一键主流程内；它们不能替代 gate，也不能绕过 Decision DB 修改硬约束。
@@ -387,7 +388,7 @@ merge 是唯一把 per-chunk finals 组装成成书的阶段。它同时完成�
 4. `lint`：同时检查 chunk 级 final 和合并后的整书，输出 `output/book_lint.md`。
 5. 可选 `consistency --apply`：命名一致性校正；默认只报告，避免普通词被误替换。
 
-### 5.11 交付门禁：十三项 fail-closed 不变量
+### 5.11 交付门禁：十四项 fail-closed 不变量
 
 `gate` 默认检查：
 
@@ -403,7 +404,10 @@ merge 是唯一把 per-chunk finals 组装成成书的阶段。它同时完成�
 10. **机械排错**：proofread 的阻断项为 0；gate 独立复核写入 `output/proofread_gate_report.md`；
 11. **全书修复**：book-repair 无待修/未决高危项，当前 final 与修复 manifest 一致；
 12. **全书链接**：`output/build_manifest.json` 存在且 source/chunk/final/merged 哈希与顺序一致；manifest 的 run 证据存在，JSONL 事件序列有效；若已封存，封存前缀必须有效。代码兜底值是 `book_link_required=false`，但本仓库 `config.yaml` 明确为 `true`；项目根存在 `config.yaml` 却无法解析 `gate.book_link_required` 时 fail-closed。严格交付审计再加 `--require-sealed`；
-13. **回溯队列**：`pending_backtrack` 不得存在未解释的 outstanding/blocked/orphan；satisfied/covered 必须由受控 apply 路径消费。
+13. **回溯队列**：`pending_backtrack` 不得存在未解释的 outstanding/blocked/orphan；satisfied/covered 必须由受控 apply 路径消费；
+14. **用量账本**：凡 critic 报告记录了 System One `logical_call_id`，账本中必须有同源的 `provider_usage` 记录；缺记录、token 不一致或账本 malformed/duplicate 均判红。没有该字段的旧书自动跳过，不要求伪造历史账本。
+
+⑭ 默认由 `pipeline.final_gate.enforce_usage_ledger: true` 启用；改成 `false` 只会把它降为 warning，生产交付不应关闭。它检查的是成本与调用证据是否同源，不替代译文质量判断。
 
 `--clean` 必须在 gate 之后执行，并且只在 gate 全绿时执行。gate ⑧ 需要读取每个 chunk 的 `critic_report.json` 中的 `_backend_path`，并用 `_final_binding` / `_reaudit` / `_audit_target` 及已验证修复链核算它是否真的对应当前 final；提前清理会导致审计缺证。一键脚本已固定顺序并加了 `gate_ok` 守卫；gate 失败时会保留全部中间产物。
 
@@ -637,6 +641,8 @@ python3 -m src.main pipeline --chapter ch01
 | `gate` | `book_link_required` 等交付证据开关 |
 | `book` / `verse` | 成书标题/章节制式与韵文对齐参数 |
 
+`book.chapter_titles` 默认 `auto`：编号章节有中文标题时生成“中文主标题（原文）”；源书使用命名标题（如 `Story of the Door`）且首块没有可验证的“第N章”中文标题时，保留章源 H1，避免拿自由标题行造成语义错配。`bilingual` / `zh` 是严格制式，`keep` 一律保留原文；lint 在 `auto` 下按逐章期望标题精确核验，不会把英文回退伪装成双语成功。
+
 ### 8.3 解释器与依赖
 
 - 支持 Python 3.10+；CI 固定测试 3.10 与 3.13。
@@ -809,7 +815,7 @@ python3 scripts/build_epub.py --md "output/<书名>.md" --out output/book.epub
 | `notes-normalize --apply` | 注释去重、孤儿改锚、顺编号 |
 | `proofread [--apply]` | 成书机械排错；默认只报告，`--apply` 仅删拼接残留标题/不可见字符 |
 | `qa-report` | 从当前 final 重建机器可核验的 QA_REPORT；写命令受单实例锁保护 |
-| `lint` / `gate` | 成书格式检查；十三项交付不变量检查 |
+| `lint` / `gate` | 成书格式检查；十四项交付不变量检查 |
 | `book-link-audit [--require-sealed]` | 重新推导 source → chunk → final → merged 链接，校验 manifest 与运行日志封存 |
 | `book-link-audit --update-merged --stage ...` | 在 notes-normalize / proofread 后更新 merged 哈希与阶段历史 |
 | `golden` / `golden-gate [--ab]` | Golden Set 跑分、模型×effort A/B、人工基线动态门禁 |
@@ -824,6 +830,7 @@ python3 -m pytest -q tests/test_round159_integrated_collision_guard.py
 python3 -m pytest -q tests/test_round161_usage_ledger.py
 python3 -m pytest -q tests/test_round162_entity_question_triage.py
 python3 -m pytest -q tests/test_round163_proxy_dependency.py
+python3 -m pytest -q tests/test_round164_full_audit_fixes.py
 python3 -m pytest -q tests/test_round158_book_linker.py
 python3 -m pytest -q tests/test_round158_task_logging.py tests/test_round158_task_log_shell.py
 python3 -m pytest -q tests/test_round158_name_only_fastpath.py
@@ -857,6 +864,8 @@ python3 -c "import yaml; yaml.safe_load(open('config.yaml', encoding='utf-8'))"
 - 账本不保存 prompt 或 response 正文，只保存 SHA-256 和字符数，避免把译文、密钥或模型输出二次落盘；
 - `_backend_diagnostics` 会记录 `logical_call_id`，因此 critic 报告能和账本逐次请求对账，而不是只信进程内累计计数器。
 
+usage 上下文由散装模块和自动生成单体共享：两边使用同一个进程级 `threading.local`，active logger 也可从单体入口回退获取。这样即使 System One backend 由 `src.judges.*` 导入、而 `usage_scope` 位于单体入口，run/chapter/chunk/stage/logical_call_id 仍会进入同一请求记录；否则 gate ⑭ 会以账本不闭环判红。
+
 实体一致性采用 `typesafe.entity_question_mode: hybrid`：先在本地用与 Round 110 护栏相同的规范名/变体子串检查，已出现的实体直接记为合规，只把未命中的少数实体提交给 System One；`llm` 保留旧的 `6+N` 全量提问，供 A/B 或紧急回退。两种模式使用同一套 qid、聚合和拒因逻辑。真实 `ch03` 单块对照中，问题数下降 46%–73%，判定（含 `REJECT` 的具体违规实体）保持一致。
 
 常用命令：
@@ -888,7 +897,7 @@ python3 -m src.main usage-reconcile --require-critic \
 4. `book-repair --apply` 返回 0，`pending=0 / blocking=0`；
 5. `recalibrate-critic --all --apply` 完成，`stale=0`；
 6. `book-link-audit --require-sealed` 通过；
-7. `gate` ①–⑬ 全绿；
+7. `gate` ①–⑭ 全绿；
 8. `build_integrated.py --check`、`sync_book_lint_mirror.py --check`、双解释器全量测试通过。
 
 任何一项失败都不应通过删除报告、伪造 manifest 或 `--allow-incomplete` 绕过。
@@ -962,23 +971,23 @@ python3 -m src.main usage-reconcile --require-critic \
 
 ---
 
-## 12. 当前验收基线（Round 158 生产运行 / Round 163 代码回归，2026-11-23）
+## 12. 当前验收基线（Round 164 生产运行 / 2026-11-24）
 
-以下是一次本地参考运行的验收数字，用来说明系统当前的交付强度；它们不是仓库常量，后续书籍和配置会不同。
+以下是一次本地参考运行的验收数字，用来说明系统当前的交付强度；它们不是仓库常量，后续书籍和配置会不同。本节生产数字来自《化身博士》；Round 158 的 953 chunk《沙丘》规模基线仍是历史参考，但不用于证明 Round 164 的新账本契约。
 
-- 规模：7 章、953 个 chunk；
-- 交付：`953/953 COMPLETED`；
+- 规模：13 章、95 个 chunk；
+- 交付：`95/95 COMPLETED`；
 - QA fallback：0；
-- 双关核销：`8/8`，无 blanket waiver；
-- 校准裁决：`100.0%`（`backends={'jev': 953}`；`exact=800`、`repaired=153`、`stale=0`、`unbound=0`）；
+- 校准裁决：`100.0%`（`backends={'jev': 95}`；`exact=95`、`repaired=0`、`stale=0`、`unbound=0`）；
 - book-repair：`pending=0`、`blocking=0`；
 - pending_backtrack：0；
-- gate：①–⑬ 全绿；
-- 运行证据：`book-link-audit --require-sealed` 为 `passed=30 / failed=0`；
-- 解释器回归（Round 163 代码基线）：Python 3.10 与 3.13 均为 `2589 passed, 11 skipped`；
+- gate：①–⑭ 全绿；
+- 用量账本：critic 覆盖 `95/95`、`provider_calls=414`、`warnings=0`；
+- 运行证据：`book-link-audit --require-sealed` 为 `passed=48 / failed=0`；
+- 解释器回归（Round 164 代码基线）：Python 3.10 与 3.13 均为 `2617 passed, 11 skipped`；
 - 静态检查：`build_integrated.py --check`、`sync_book_lint_mirror.py --check`、`bash -n scripts/translate_book.sh`、`git diff --check` 全绿。
 
-这次交付同时验证了 `run.seal` 的正确语义：manifest 在 merge 阶段先写，后续 gate/审计仍会向同一 JSONL 追加事件；只要已封存字节前缀不变，追加合法；截断或改写前缀仍然 fail-closed。
+这次交付同时验证了两条证据链语义：`run.seal` 的 manifest 在 merge 阶段先写，后续 gate/审计仍可向同一 JSONL 追加事件，只要已封存字节前缀不变，追加合法；gate ⑭ 则要求每个带 `logical_call_id` 的 System One critic 报告都能在 append-only 账本中核到同源 provider token 记录。任一前缀被改写、账本缺失、重复或 token 不一致，交付仍 fail-closed。
 
 ---
 

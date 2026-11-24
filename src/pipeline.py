@@ -6566,6 +6566,9 @@ def run_final_gate(
        运行日志封存证据均可从当前磁盘复算一致
     ⑬ pending_backtrack 不变量：不存在未解释的 outstanding/blocked/orphan；
        covered/satisfied 也必须由受控路径消费
+    ⑭ LLM 使用账本：凡 critic 报告记录了 System One logical_call_id 的，
+        必须能在 append-only 账本中核到同源 token 记录（防止成本与校准
+        证据链静默断裂）
     任一为红 → ok=False（translate_book.sh 以非零退出中止 / ⛔）。
     """
     root = Path(project_root) if project_root else Path(__file__).resolve().parent.parent
@@ -6789,6 +6792,7 @@ def run_final_gate(
     _evidence_errors = []
     _calibrated_n = 0
     _multi_batch_calibrated = 0
+    _usage_diag_candidates = 0
     _critic_evidence_error = None
     try:
         from src.recalibrate import critic_evidence_state as _critic_evidence_state
@@ -6815,6 +6819,9 @@ def run_final_gate(
             continue
         _bp = str((_report or {}).get("_backend_path") or "unknown")
         _backend_counts[_bp] = _backend_counts.get(_bp, 0) + 1
+        _diag = (_report or {}).get("_backend_diagnostics") or {}
+        if str(_diag.get("logical_call_id") or "").strip():
+            _usage_diag_candidates += 1
         if _critic_evidence_state is not None:
             try:
                 _evidence = _critic_evidence_state(
@@ -6845,7 +6852,6 @@ def run_final_gate(
         if _bp in _cal_sources:
             _calibrated_n += 1
             _chapter_cal[_ch]["calibrated"] += 1
-            _diag = (_report or {}).get("_backend_diagnostics") or {}
             try:
                 if int(_diag.get("batch_count") or 0) > 1:
                     _multi_batch_calibrated += 1
@@ -6864,6 +6870,51 @@ def run_final_gate(
         ch: (v["calibrated"] / v["total"] if v["total"] else 0.0)
         for ch, v in sorted(_chapter_cal.items())
     }
+
+    # ⑭ 成本账本同源性：System One 报告一旦带有 logical_call_id，就必须在
+    # append-only 账本中存在同 id 的 provider_usage 记录。该检查不替代译审
+    # 质量判定，只保证“零人工审核”下不会有整本成本与调用证据静默丢失。
+    _usage_enforce = bool(gate_cfg.get("enforce_usage_ledger", True))
+    if _usage_diag_candidates:
+        try:
+            from src.usage_ledger import reconcile_usage_ledger as _reconcile_usage
+            _usage_rec = _reconcile_usage(root=root, require_critic=True)
+            _usage_summary = {
+                "ok": bool(_usage_rec.get("ok")),
+                "provider_calls": int(_usage_rec.get("provider_usage_calls") or 0),
+                "critic_covered": int(_usage_rec.get("critic_covered") or 0),
+                "critic_reports": int(_usage_rec.get("critic_reports") or 0),
+                "warning_count": int(_usage_rec.get("warning_count") or 0),
+                "failures": list(_usage_rec.get("failures") or [])[:5],
+                "warnings": list(_usage_rec.get("warnings") or [])[:5],
+            }
+            stats["usage_ledger"] = _usage_summary
+            if not _usage_rec.get("ok"):
+                _msg = (
+                    "⑭ LLM 使用账本未闭环: "
+                    f"critic 覆盖 {_usage_summary['critic_covered']}/"
+                    f"{_usage_summary['critic_reports']}, "
+                    f"provider_calls={_usage_summary['provider_calls']}, "
+                    f"warnings={_usage_summary['warning_count']}"
+                )
+                _detail = "; ".join(_usage_summary["failures"])[:600]
+                if _detail:
+                    _msg += f" ({_detail})"
+                if _usage_enforce:
+                    failures.append(_msg)
+                else:
+                    warnings.append(_msg + "（config 显式豁免 enforce_usage_ledger=false）")
+            elif _usage_summary["warning_count"]:
+                warnings.append(
+                    f"⑭ LLM 使用账本有 {_usage_summary['warning_count']} 条非阻断告警")
+        except Exception as _usage_exc:
+            stats["usage_ledger"] = {"error": str(_usage_exc)}
+            _msg = f"⑭ LLM 使用账本核验异常: {_usage_exc}"
+            if _usage_enforce:
+                failures.append(_msg)
+            else:
+                warnings.append(_msg + "（config 显式豁免 enforce_usage_ledger=false）")
+
     if task_ids:
         # These are byte-level evidence invariants, not calibration policy.
         # They must remain active even when min_calibrated_ratio=0 or the ratio
@@ -7189,6 +7240,14 @@ def run_final_gate(
               f"blocking={_pb_stats.get('blocking', 0)}")
     else:
         print(f"  ⑬ 回溯队列: 不可用 ({_pb_stats.get('reason') or 'unknown'})")
+    _ul_stats = stats.get("usage_ledger") or {}
+    if _ul_stats.get("error"):
+        print(f"  ⑭ 使用账本: 异常 {_ul_stats['error']}")
+    elif _ul_stats:
+        print(f"  ⑭ 使用账本: critic={_ul_stats.get('critic_covered', 0)}/"
+              f"{_ul_stats.get('critic_reports', 0)}, "
+              f"provider_calls={_ul_stats.get('provider_calls', 0)}, "
+              f"warnings={_ul_stats.get('warning_count', 0)}")
     for f in failures:
         print(f"  ❌ {f}")
     if result["ok"]:

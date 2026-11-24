@@ -20,6 +20,12 @@ from src.utils.llm_adapter import get_llm_client_for_task
 from src.test_golden_set import run_golden_ab, run_golden_test
 
 
+# This module is a manual performance/memory probe, not a pytest test module.
+# It performs real API calls and allocates gigabytes of RAM; collecting it in
+# the normal suite makes CI depend on live credentials and machine headroom.
+__test__ = False
+
+
 def get_system_memory() -> dict:
     """获取系统内存信息"""
     mem = psutil.virtual_memory()

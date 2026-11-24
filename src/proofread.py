@@ -34,6 +34,8 @@ _INVISIBLE_RE = re.compile('[\u200b\u200c\u200d\ufeff]')
 _CONTROL_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]')
 _HTML_TAG_RE = re.compile(r'</?[A-Za-z][^>\n]{0,120}>')
 _DUP_PUNCT_RE = re.compile(r'([，。；：、])\1+')
+_DUP_HONORIFIC_RE = re.compile(
+    r'(先生|女士|医生|博士|夫人|小姐|爵士|大人|陛下|殿下|教授)\1+')
 _REPEAT_EMPHASIS_RE = re.compile(r'([？！])\1+')
 _SPACE_BEFORE_PUNCT_RE = re.compile(r'[ \t]+[，。；：、？！]')
 _HALF_PUNCT_RE = re.compile(r'(?<=[\u4e00-\u9fff])[;:!?,](?=[\u4e00-\u9fff\s]|$)')
@@ -153,6 +155,12 @@ def _scan_text(text: str, input_lengths: Optional[Dict[str, int]] = None) -> Lis
             issues, rule="duplicate_punctuation", severity="blocking",
             message="连续重复标点", chapter=chapter, line=line,
             excerpt=_excerpt(lines[line - 1]))
+    for match in _DUP_HONORIFIC_RE.finditer(text):
+        chapter, line = chapter_at(match.start())
+        _add_issue(
+            issues, rule="duplicate_honorific", severity="blocking",
+            message="姓名后缀敬称连续重复", chapter=chapter, line=line,
+            excerpt=_excerpt(lines[line - 1]), fixable=True)
     for match in _REPEAT_EMPHASIS_RE.finditer(text):
         chapter, line = chapter_at(match.start())
         _add_issue(
@@ -315,6 +323,10 @@ def _apply_safe(text: str) -> Tuple[str, List[dict]]:
         if count:
             fixed.append({"rule": rule, "line": 0, "action": action,
                           "count": count})
+    new_text, count = _DUP_HONORIFIC_RE.subn(r'\1', new_text)
+    if count:
+        fixed.append({"rule": "duplicate_honorific", "line": 0,
+                      "action": "collapsed", "count": count})
     return new_text, fixed
 
 

@@ -311,6 +311,18 @@ Schema 如下：
             reason = f"【来源】{ref.get('allusion_target')} | 【策略】{strategy} | 【依据】{ref.get('reason')}"
 
             if source and translation:
+                # L1 原文 attestation：source_text 必须是当前 chunk 原文中的
+                # 连续片段（空白/弯引号归一后）。模型曾把章节标题与双关
+                # 拼成 "Mr. Hyde ... Mr. Seek" 这种原文不存在的合成 key，
+                # 再因含大写词被升为 TERMINOLOGY；这种无出处硬约束会污染
+                # 全书名称统一，必须在写 Decision DB 前丢弃。
+                if not alias_attested_in_text(str(source), text_chunk):
+                    print(
+                        f"  ℹ️ [Reference Agent] 丢弃无原文出处的考据: "
+                        f"{str(source)[:80]}",
+                        file=sys.stderr,
+                    )
+                    continue
                 # 扫描全章所有包含该 source_text 的 chunk
                 all_affected = self._find_chunks_containing(source)
                 if affected_chunks:

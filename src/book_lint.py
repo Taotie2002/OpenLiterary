@@ -9,7 +9,7 @@ tests/test_round119_mirror_parity.py）。
   - finalize_outputs       对 output/ch*/*_final.json 批量执行（dry-run/apply）；
   - lint_texts / lint_book 成书级 lint（finals + merged 双跑）；
   - postprocess_chunk_text merge 前处理（页眉/版本行/内嵌章节标题剥离）；
-  - chapter_heading        merge 层章节标题（bilingual|zh|keep 三制式）。
+  - chapter_heading        merge 层章节标题（auto|bilingual|zh|keep 四制式）。
 """
 from __future__ import annotations
 
@@ -51,10 +51,12 @@ _PART_HEAD_RE = re.compile(r'^\s*#\s*第[一二三四五六七八九十百千零
 _HEADING_STYLE_RE = re.compile(
     r'^#\s*第[一二三四五六七八九十百千零〇\d]+\s*(?:章|部|卷|篇|节)(?:\s|$|[（(])')
 
-# merged 页眉残留（lint）
+# merged 页眉残留（lint）。古腾堡中文只认页眉形态，不能把正文里
+# “基于古腾堡计划的一份转录文本”这类正常译文当成未清理页眉。
 _FRONTMATTER_RESIDUE_RES = [
     ("Gutenberg 英文残留", re.compile(r'The Project Gutenberg eBook')),
-    ("Gutenberg 中文残留", re.compile(r'古腾堡')),
+    ("Gutenberg 中文残留", re.compile(
+        r'(?m)^[ \t]*#?[ \t]*古腾堡计划(?:电子书)?[ \t]*(?:\r?$|\n)')),
     ("版本行残留", re.compile(r'MILLENNIUM FULCRUM|千[禧年]*年支点版')),
     ("标题粘连残留", re.compile(r'ofAlice')),
     ("章节标题缺空格", re.compile(r'CHAPTER\s+[IVXLCDM]+\.(?=[A-Z])')),
@@ -548,11 +550,48 @@ def lint_book(project_root=None, output_dir=None, merged_path=None) -> dict:
             n = len(pat.findall(mtext))
             if n:
                 failures.append(f"merged: {name} {n} 处")
-        style = str(_book_style_config().get("chapter_titles", "bilingual"))
+        style = str((_book_config_for_root(root) or _book_style_config())
+                    .get("chapter_titles", "auto"))
         headings = [ln.strip() for ln in mtext.split('\n') if ln.startswith('# ')]
         stats["headings"] = len(headings)
-        if style in ("bilingual", "zh"):
-            for h in headings[1:]:
+        chapter_ids = [
+            p.stem for p in sorted((root / "input").glob("ch*.md"),
+                                   key=_natural_name_key)]
+        expected_headings = []
+        actual_headings = headings[1:]
+        if chapter_ids:
+            expected_headings = [
+                chapter_heading(root, cid, style=style) for cid in chapter_ids]
+            # merge 可能写书名 H1，也可能直接从第一章开始；按数量选择
+            # 偏移，不能无条件丢掉第一个 H1（否则 ch01 会漏检）。
+            if len(headings) == len(expected_headings):
+                actual_headings = headings
+            elif len(headings) == len(expected_headings) + 1:
+                actual_headings = headings[1:]
+        if style == "auto" and expected_headings:
+            if len(actual_headings) != len(expected_headings):
+                failures.append(
+                    f"merged: auto 章节标题数不符（期望 {len(expected_headings)}，"
+                    f"实际 {len(actual_headings)}）")
+            else:
+                for got, exp in zip(actual_headings, expected_headings):
+                    if got != f"# {exp}":
+                        failures.append(
+                            f"merged: 章节标题与逐章期望不符: {got[:40]} != # {exp[:40]}")
+            fallback_ids = [
+                cid for cid, exp in zip(chapter_ids, expected_headings)
+                if not _HEADING_STYLE_RE.match(f"# {exp}")]
+            if fallback_ids:
+                shown = ",".join(fallback_ids[:8])
+                more = f" 等 {len(fallback_ids)} 章" if len(fallback_ids) > 8 else ""
+                warnings.append(
+                    f"merged: auto 命名标题无可靠中译，保留源 H1（{shown}{more}）")
+        elif style in ("bilingual", "zh") or style == "auto":
+            if expected_headings and len(actual_headings) != len(expected_headings):
+                failures.append(
+                    f"merged: 章节标题数不符（期望 {len(expected_headings)}，"
+                    f"实际 {len(actual_headings)}）")
+            for h in actual_headings:
                 if not _HEADING_STYLE_RE.match(h):
                     failures.append(f"merged: 章节标题不符合制式({style}): {h[:40]}")
         for h in headings:
@@ -615,6 +654,7 @@ def postprocess_chunk_text(text: str, chapter_id: str, chunk_idx: int) -> str:
     """merge 前处理：剥离页眉/版本行残留 + chunk 内嵌章节标题行。"""
     out = []
     leading_heading_block = True
+    leading_titles = set()
     for line in text.split('\n'):
         s = line.strip()
         if _FRONTMATTER_LINE_RE.match(s):
@@ -630,6 +670,13 @@ def postprocess_chunk_text(text: str, chapter_id: str, chunk_idx: int) -> str:
                 out.append(line)
                 continue
             if s.startswith('# '):
+                leading_titles.add(s[2:].strip())
+                continue
+            # 首个 H1 常被译者复制成无 # 的标题行或 H2；同一标题在
+            # 正文开始前只保留 merge 层生成的那一个 H1。
+            m = re.match(r'^##\s+(.+?)\s*$', s)
+            candidate = m.group(1).strip() if m else s
+            if candidate in leading_titles:
                 continue
             leading_heading_block = False
         out.append(line)
@@ -637,15 +684,19 @@ def postprocess_chunk_text(text: str, chapter_id: str, chunk_idx: int) -> str:
 
 
 def chapter_heading(project_root, chapter_id: str, style: str = None) -> str:
-    """merge 层章节标题。默认 config.book.chapter_titles（bilingual）。
+    """merge 层章节标题。默认 config.book.chapter_titles（auto）。
 
+    auto:      编号章节有中文标题时用双语；命名标题无可靠中文标题时保留原文 H1
     bilingual: "第一章 掉进兔子洞（Down the Rabbit-Hole）"
     zh:        "第一章 掉进兔子洞"
     keep:      input/<ch>.md 原始 H1（清理 Gutenberg 前缀）
     """
     root = Path(project_root)
     if style is None:
-        style = str(_book_style_config().get("chapter_titles", "bilingual"))
+        cfg = _book_config_for_root(root)
+        if not cfg:
+            cfg = _book_style_config()
+        style = str(cfg.get("chapter_titles", "auto"))
     orig = ""
     md = root / "input" / f"{chapter_id}.md"
     if md.exists():
@@ -673,6 +724,8 @@ def chapter_heading(project_root, chapter_id: str, style: str = None) -> str:
                 zh = re.sub(r'\[\^[^\]]+\]', '', m.group(1)).strip()
                 zh = zh.rstrip('。．.')
                 break
+    if style == "auto":
+        style = "bilingual" if zh else "keep"
     if style == "keep":
         return orig_clean or chapter_id
     if style == "zh":

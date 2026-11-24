@@ -137,6 +137,40 @@ class TestConfirmStage:
         ref_sources = [r["source"] for r in recorded if "source" in r]
         assert ref_sources == ["morganatic"]  # wild-cat 已被确认阶段剔除
 
+    def test_process_chunk_discards_unattested_composite_reference(self, monkeypatch):
+        agent = self._agent()
+        synthetic = {
+            "references": [{
+                "source_text": "Mr. Hyde ... Mr. Seek",
+                "allusion_target": "hide-and-seek 双关",
+                "strategy": "CULTURAL_EQUIVALENT",
+                "translated_term": "寻者先生",
+                "reason": "文学双关，不是全书术语",
+            }],
+            "entities": [],
+        }
+        agent.llm = _StubLLM(output=json.dumps(synthetic, ensure_ascii=False))
+        monkeypatch.setattr(
+            agent, "_run_confirm_stage",
+            lambda cid, text, data: dict(synthetic))
+        monkeypatch.setattr(
+            agent, "_find_chunks_containing",
+            lambda source: pytest.fail("unattested source must not enter decision path"))
+        recorded = []
+
+        class _StubDB:
+            def add_decision(self, **kw):
+                recorded.append(kw)
+
+        agent.db = _StubDB()
+        monkeypatch.setattr(
+            agent, "_register_entities",
+            lambda cid, ents, source_text=None: recorded.append({"entities": ents}))
+        agent.process_chunk(
+            "ch03_chunk004",
+            "“If he be Mr. Hyde,” he had thought, “I shall be Mr. Seek.”")
+        assert recorded == []
+
     def test_monolith_mirror(self, monkeypatch):
         import src.translator_agent as ta
 

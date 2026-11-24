@@ -107,6 +107,33 @@ _BR_GOM_WRONG_MARKERS = (
     "弗雷曼传说", "弗雷曼的传说", "禁忌体系", "沙虫", "沙虫之牙",
 )
 
+# A duplicated honorific is mechanically invalid Chinese and can be produced by
+# name unification when the replacement already ends in the same suffix found
+# immediately after the matched source form.  Collapsing it does not change the
+# sentence's identity, so it is safe even without a work-specific rule.
+_BR_REPEATED_HONORIFIC_RE = re.compile(
+    r"(先生|女士|医生|博士|夫人|小姐|爵士|大人|陛下|殿下|教授)\1+")
+
+# Source-anchored contextual name repairs for a name whose correct referent is
+# determined by the English sentence, not by a global canonical form.  A bare
+# find/replace would be unsafe: the same Chinese name occurs in legitimate
+# places in these chunks.  Each entry binds one exact Chinese phrase to an
+# English source anchor and is never applied when that anchor is absent.
+_BR_SOURCE_ANCHORED_PHRASE_RULES: Tuple[
+    Tuple[str, str, Tuple[str, ...]], ...
+] = (
+    ("他对厄特森先生的无知", "他对海德先生的无知",
+     ("his ignorance of Mr. Hyde",)),
+    ("他对厄特森先生的了解", "他对海德先生的了解",
+     ("it was his knowledge",)),
+    ("真正的厄特森先生面貌", "真正的海德先生面貌",
+     ("the real Mr. Hyde",)),
+    # Hyde/hide and Seek/seek form a deliberate pun.  "寻者先生" is the
+    # correct contextual rendering and must not be normalized to Utterson.
+    ("那我就是厄特森先生", "那我就是寻者先生",
+     ("I shall be Mr. Seek",)),
+)
+
 # These are not contextual titles or free translation choices.  They are
 # alternate surface forms for the same source entity, with the canonical
 # direction established by the work profile and entity registry.  Keep this
@@ -841,6 +868,88 @@ def _br_source_term_count(source: str, term: str) -> int:
     return len(re.findall(pattern, source, re.IGNORECASE))
 
 
+def _br_source_anchor_present(source: str, anchor: str) -> bool:
+    """Whitespace/case-insensitive English source attestation."""
+    normalized_source = re.sub(r"\s+", " ", source or "").casefold()
+    normalized_anchor = re.sub(r"\s+", " ", anchor or "").casefold()
+    return bool(normalized_anchor and normalized_anchor in normalized_source)
+
+
+def _br_plan_repeated_honorific(
+    text: str, source: str,
+) -> Tuple[str, List[Dict[str, Any]]]:
+    """Collapse mechanically duplicated Chinese honorifics.
+
+    Requiring a non-empty source slice keeps this inside the repair pipeline's
+    evidence discipline, although the duplication itself is already objective.
+    """
+    if not text or not source.strip():
+        return text, []
+    matches = list(_BR_REPEATED_HONORIFIC_RE.finditer(text))
+    if not matches:
+        return text, []
+    working, count = _BR_REPEATED_HONORIFIC_RE.subn(r"\1", text)
+    if not count:
+        return text, []
+    first = matches[0]
+    return working, [{
+        "rule": "repeated_honorific_collapse",
+        "from": first.group(0),
+        "to": first.group(1),
+        "count": count,
+        "context": _br_excerpt(
+            text[max(0, first.start() - 40):min(len(text), first.end() + 60)]),
+        "evidence": {
+            "source_supported": True,
+            "reason": "adjacent duplicate honorific is mechanically invalid",
+        },
+    }]
+
+
+def _br_plan_source_anchored_contextual_names(
+    text: str, source: str,
+) -> Tuple[str, List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Repair contextual person references only when the source sentence proves it.
+
+    Unlike ``_BR_CANONICAL_ALIAS_RULES``, these mappings are intentionally
+    phrase-local.  The same wrong surface may be legitimate elsewhere in the
+    same chunk, so a global alias replacement would overreach.
+    """
+    if not text or not source:
+        return text, [], []
+    working = text
+    changes: List[Dict[str, Any]] = []
+    blocking: List[Dict[str, Any]] = []
+    for wrong, right, anchors in _BR_SOURCE_ANCHORED_PHRASE_RULES:
+        count = working.count(wrong)
+        if not count:
+            continue
+        if not all(_br_source_anchor_present(source, anchor) for anchor in anchors):
+            continue
+        if count != 1:
+            blocking.append({
+                "kind": "source_anchored_name_repair_ambiguous",
+                "severity": "high",
+                "detail": f"{wrong!r} occurs {count} times; source anchor matches but occurrence is ambiguous",
+            })
+            continue
+        first = working.find(wrong)
+        working = working.replace(wrong, right, 1)
+        changes.append({
+            "rule": "source_anchored_contextual_name_repair",
+            "from": wrong,
+            "to": right,
+            "count": 1,
+            "context": _br_excerpt(
+                text[max(0, first - 50):min(len(text), first + len(wrong) + 80)]),
+            "evidence": {
+                "source_anchors": list(anchors),
+                "source_supported": True,
+            },
+        })
+    return working, changes, blocking
+
+
 def _br_plan_canonical_aliases(
     text: str, source: str,
 ) -> Tuple[str, List[Dict[str, Any]]]:
@@ -1150,6 +1259,15 @@ def _br_plan_text(
     working = final
     changes: List[Dict[str, Any]] = []
     blocking: List[Dict[str, Any]] = []
+
+    working, honorific_changes = _br_plan_repeated_honorific(
+        working, source=source)
+    changes.extend(honorific_changes)
+
+    working, contextual_changes, contextual_blocking = (
+        _br_plan_source_anchored_contextual_names(working, source=source))
+    changes.extend(contextual_changes)
+    blocking.extend(contextual_blocking)
 
     working, note_changes = _br_plan_note_repairs(working)
     changes.extend(note_changes)

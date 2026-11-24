@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 def _configured_style() -> str:
     data = yaml.safe_load((ROOT / "config.yaml").read_text(encoding="utf-8")) or {}
-    return (data.get("book") or {}).get("chapter_titles", "bilingual")
+    return (data.get("book") or {}).get("chapter_titles", "auto")
 
 
 def _mk(tmp_path, finals, merged=None):

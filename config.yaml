@@ -249,6 +249,10 @@ pipeline:
     enforce_calibrated_ratio: true
     min_calibrated_ratio: 0.95
     calibrated_backends: ["jev"]
+    # 交付门禁第 ⑭ 项：critic 报告一旦记录了 System One logical_call_id，
+    # 账本必须能核到同源 provider token 记录；否则成本/校准证据链断裂。
+    # 旧书没有该字段时自动跳过，不要求伪造历史账本。
+    enforce_usage_ledger: true
 
   # 纯专名修复的受控闭环：只有 Decision DB 与 entity_registry 权威审计
   # 清零后，consolidate 才允许对严格候选重审 critic，并把 DIRTY 闭回 COMPLETED。
@@ -539,8 +543,10 @@ typesafe:
 
 # ── 成书形态 ───────────────────────────────────────────────────────
 book:
-  # bilingual=中文主标题（原文括注）；zh=仅中文；keep=沿用章源 H1。
-  chapter_titles: bilingual
+  # auto=编号章节优先中文主标题+原文括注；命名标题若没有可验证的
+  # “第N章”中文标题，则保留章源 H1（不拿首块里可能错位的自由标题行冒险）。
+  # bilingual/zh 为严格制式；keep 一律沿用章源 H1。
+  chapter_titles: auto
   # 留空自动推断；可显式填写，决定 output/<中文书名>.md 的文件名。
   title_zh: ""
 

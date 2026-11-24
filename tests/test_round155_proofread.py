@@ -97,6 +97,26 @@ class TestProofreadRules:
         assert by_rule["duplicate_punctuation"] == "blocking"
         assert by_rule["repeated_emphasis"] == "warning"
 
+    def test_duplicate_honorific_blocks_and_apply_collapses(self, tmp_path):
+        text = "# 第一章 起点\n\n律师厄特森先生先生来访。\n"
+        root, out, merged = _write_book(tmp_path, text)
+        dry = proofread_book(project_root=root, output_dir=out,
+                             merged_path=merged, apply=False)
+        issue = next(item for item in dry["issues"]
+                     if item["rule"] == "duplicate_honorific")
+        assert issue["severity"] == "blocking"
+        assert merged.read_text(encoding="utf-8") == text
+
+        repaired = proofread_book(project_root=root, output_dir=out,
+                                  merged_path=merged, apply=True)
+        assert "厄特森先生先生" not in merged.read_text(encoding="utf-8")
+        assert "厄特森先生来访" in merged.read_text(encoding="utf-8")
+        assert repaired["changed"] is True
+
+    def test_single_honorific_is_not_reported(self):
+        issues = _scan_text("# 第一章 起点\n\n厄特森先生来访。\n")
+        assert not any(item["rule"] == "duplicate_honorific" for item in issues)
+
     def test_markdown_hard_break_is_not_trailing_whitespace(self):
         hard_break = _scan_text("# 第一章 起点\n\n诗行甲  \n诗行乙。\n")
         assert not any(issue["rule"] == "trailing_whitespace"

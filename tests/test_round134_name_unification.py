@@ -164,6 +164,60 @@ class TestMapsApplyGeneric:
         assert new_text == "雷托公爵看着雷托公爵。雷托公爵点头。"
         assert st["forms"] + st["tokens"] == 1, st
 
+    @pytest.mark.parametrize("source,target", [
+        ("加布里埃尔·约翰·厄特森", "厄特森先生"),
+        ("伊丽莎白·班纳特", "班纳特女士"),
+        ("威廉·兰尼恩", "兰尼恩医生"),
+        ("海伦·沃恩", "沃恩博士"),
+    ])
+    def test_target_honorific_merges_with_external_suffix(self, source, target):
+        from src.core.decision_engine import apply_name_unification
+        honorific = next(
+            item for item in ("先生", "女士", "医生", "博士", "夫人", "小姐")
+            if target.endswith(item)
+        )
+        maps = {
+            "authorities": [target],
+            "forms": [[source, target, target]],
+            "tokens": {},
+        }
+        new_text, st = apply_name_unification(source + honorific + "来访。", maps)
+        assert new_text == target + "来访。", (new_text, st)
+        assert honorific * 2 not in new_text
+        assert st["forms"] == 1
+
+
+class TestSharedTitleGuard:
+    def test_only_shared_honorific_is_weak_evidence(self):
+        from src.core.decision_engine import shared_title_evidence_is_weak
+        assert shared_title_evidence_is_weak("寻者先生", "厄特森先生")
+        assert shared_title_evidence_is_weak("恩菲尔德先生", "厄特森先生")
+
+    def test_real_one_character_drift_and_non_title_names_survive(self):
+        from src.core.decision_engine import shared_title_evidence_is_weak
+        assert not shared_title_evidence_is_weak("兰宁医生", "兰尼恩医生")
+        assert not shared_title_evidence_is_weak("戈姆刺", "戈姆·贾巴尔")
+
+    def test_scan_does_not_emit_title_only_candidate(self, tmp_path):
+        from src.core.decision_engine import build_name_unification_maps
+        _db, conn = _mk_db(tmp_path, [
+            ("厄特森先生", ["Mr. Utterson"], "person")])
+        text = "厄特森先生走了。寻者先生来了。寻者先生笑了。"
+        maps = build_name_unification_maps(conn, text)
+        assert "寻者先生" not in maps["token_candidates"], maps["token_candidates"]
+        conn.close()
+
+    def test_stale_true_cache_cannot_approve_title_only_pair(self, tmp_path):
+        from src.consistency import _vet_name_drift_candidates
+        cache = tmp_path / "_cache.json"
+        cache.write_text(json.dumps({"寻者先生->厄特森先生": True}), encoding="utf-8")
+        approved = _vet_name_drift_candidates(
+            {"寻者先生": {"to": "厄特森先生", "count": 3, "contexts": [],
+                          "entity": "厄特森先生", "sources": ["Mr. Utterson"]}},
+            {"llm_vetting": True}, cache,
+        )
+        assert approved == {}
+
 
 class TestScanCandidates:
     @staticmethod

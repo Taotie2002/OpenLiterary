@@ -1164,6 +1164,13 @@ def build_name_unification_maps(conn, text: str = "", preferred_forms: Optional[
                                 run = _longest_common_run(win, a)
                                 if len(run) < 2:
                                     continue
+                                # 只共享“先生/医生/夫人…”等通用敬称，且敬称前的
+                                # 身份词毫不相近时，不构成同一专名的书写漂移。
+                                # 典型污染：寻者先生→厄特森先生（共享「先生」）。
+                                # 兰宁医生/兰尼恩医生这类身份词仅差一字的真漂移
+                                # 仍可通过，不会被通用敬称护栏误杀。
+                                if shared_title_evidence_is_weak(win, a):
+                                    continue
                                 if len(run) >= len(a) and len(win) > len(a):
                                     # 整锚点连续命中 + 额外字 = 「名字后接谓语/修饰」
                                     # 的句子片段（莫希阿姆说 / 哈克南军队），非书写漂移。
@@ -1185,6 +1192,8 @@ def build_name_unification_maps(conn, text: str = "", preferred_forms: Optional[
                 if win in candidates or win in tokens or win in guards:
                     continue
                 run = _longest_common_run(win, a)
+                if shared_title_evidence_is_weak(win, a):
+                    continue
                 cnt = scan_text.count(win)
                 if not (cnt >= 2 or (cnt >= 1 and len(run) >= 3)):
                     continue
@@ -1290,6 +1299,15 @@ def apply_name_unification(text: str, maps: Dict[str, Any]) -> Tuple[str, Dict[s
                 tail = _t[len(got):]
                 if text[m.end():m.end() + len(tail)] == tail:
                     return got
+            # 目标形自带敬称，而匹配边界外的原文紧接同一敬称：
+            # 「加布里埃尔·约翰·厄特森」→「厄特森先生」时，后面的「先生」
+            # 会被原样保留，旧实现因而产出「厄特森先生先生」。让原文敬称
+            # 自然补齐，去掉 replacement 末尾的重复敬称即可。
+            for honorific in sorted(_ZH_HONORIFIC_SUFFIXES, key=len, reverse=True):
+                if (_t.endswith(honorific)
+                        and text.startswith(honorific, m.end())):
+                    _t = _t[:-len(honorific)]
+                    break
             counter["n"] += 1
             return _t
 
@@ -1435,6 +1453,13 @@ _ZH_ROLE_WORDS = frozenset({
     # 盖乌斯/海伦，污染全书）。只允许作为 context/guard，禁止 replace。
     "真言者", "尊母",
 })
+
+# 可紧贴在姓名后的敬称。名称统一时，如果目标形末尾已有敬称、正文匹配边界外
+# 又紧跟同一个敬称，必须合并为一个；否则会产生「厄特森先生先生」。
+_ZH_HONORIFIC_SUFFIXES = (
+    "先生", "女士", "医生", "博士", "夫人", "小姐", "爵士",
+    "大人", "陛下", "殿下", "教授",
+)
 
 # 中文泛指修饰/前缀（老/大/小…）
 _ZH_GENERIC_MODIFIERS = (
@@ -1925,6 +1950,45 @@ def _longest_common_run(a, b, min_len=2):
                 dp[j] = 0
             prev = cur
     return best if len(best) >= min_len else ""
+
+
+def _is_one_edit_variant(a, b):
+    """两个身份词是否相同或仅差一个字符（插入/删除/替换）。"""
+    if a == b:
+        return True
+    if abs(len(a) - len(b)) > 1:
+        return False
+    if len(a) == len(b):
+        return sum(x != y for x, y in zip(a, b)) <= 1
+    short, long = (a, b) if len(a) < len(b) else (b, a)
+    return any(long[:i] + long[i + 1:] == short for i in range(len(long)))
+
+
+def shared_title_evidence_is_weak(a, b):
+    """判断两个名形是否只靠通用敬称产生“相似证据”。
+
+    长公共段为「先生/医生/夫人…」这类纯敬称时，敬称前的身份词必须有
+    足够字面相似度，才可能是同一专名的音译/错字漂移。例如：
+      - 兰宁医生 / 兰尼恩医生 → 身份词差一插入字，保留候选；
+      - 寻者先生 / 厄特森先生 → 身份词无字面关系，拒绝候选。
+
+    非纯敬称的公共段（厄崔迪/阿特雷德斯）不受此函数限制。
+    """
+    run = _longest_common_run(a, b)
+    if not run or not canonical_is_title_only(run):
+        return False
+    ids_a = canonical_identity_tokens(a)
+    ids_b = canonical_identity_tokens(b)
+    if not ids_a or not ids_b:
+        return True
+    if ids_a & ids_b:
+        return False
+    stem_a = "".join(sorted(ids_a))
+    stem_b = "".join(sorted(ids_b))
+    # 兰宁/兰尼恩这类二次音译可能差两次编辑，但仍共享「兰」并保持较高
+    # 字面 Dice 相似度；寻者/厄特森则没有任何共享身份字。
+    return not (_is_one_edit_variant(stem_a, stem_b)
+                or name_char_similarity(stem_a, stem_b) >= 0.4)
 
 
 def _split_by_common_run(a, b):

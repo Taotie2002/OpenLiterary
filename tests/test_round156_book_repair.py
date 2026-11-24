@@ -13,7 +13,9 @@ from src.book_repair import (
     _br_plan_core_swaps,
     _br_plan_note_repairs,
     _br_plan_omissions,
+    _br_plan_repeated_honorific,
     _br_plan_sentence_core_swaps,
+    _br_plan_source_anchored_contextual_names,
     apply_book_repairs,
     verify_book_repairs,
 )
@@ -173,6 +175,62 @@ class TestFootnoteShapeRepair:
         assert "沙虫" not in repaired
         assert len(changes) == 1
         assert changes[0]["rule"] == "gom_jabbar_fact_repair"
+
+
+class TestContextualNameAndHonorificRepair:
+    def test_repeated_honorific_is_collapsed_with_source_evidence(self):
+        repaired, changes = _br_plan_repeated_honorific(
+            "律师厄特森先生先生来访。", source="Mr. Utterson came in.")
+        assert repaired == "律师厄特森先生来访。"
+        assert len(changes) == 1
+        assert changes[0]["rule"] == "repeated_honorific_collapse"
+
+    def test_repeated_honorific_requires_a_source_slice(self):
+        text = "律师厄特森先生先生来访。"
+        repaired, changes = _br_plan_repeated_honorific(text, source="")
+        assert repaired == text and changes == []
+
+    def test_hyde_contextual_fix_requires_exact_source_anchor(self):
+        text = (
+            "让他的愤慨不断膨胀的是他对厄特森先生的无知；"
+            "如今，他的愤慨则源于他对厄特森先生的了解。"
+        )
+        source = (
+            "it was his ignorance of Mr. Hyde that had swelled his indignation; "
+            "now, by a sudden turn, it was his knowledge."
+        )
+        repaired, changes, blocking = _br_plan_source_anchored_contextual_names(
+            text, source=source)
+        assert "他对海德先生的无知" in repaired
+        assert "他对海德先生的了解" in repaired
+        assert len(changes) == 2 and blocking == []
+
+        unchanged, no_changes, _ = _br_plan_source_anchored_contextual_names(
+            text, source="Mr. Utterson walked home.")
+        assert unchanged == text and no_changes == []
+
+    def test_real_hyde_and_seek_pun_are_repaired_separately(self):
+        text = (
+            "想看看真正的厄特森先生面貌如何。\n\n"
+            "“如果他是海德先生，”他曾这样想，“那我就是厄特森先生。”"
+        )
+        source = (
+            "curiosity to behold the features of the real Mr. Hyde. "
+            "“If he be Mr. Hyde,” he had thought, “I shall be Mr. Seek.”"
+        )
+        repaired, changes, blocking = _br_plan_source_anchored_contextual_names(
+            text, source=source)
+        assert "真正的海德先生面貌" in repaired
+        assert "那我就是寻者先生" in repaired
+        assert len(changes) == 2 and blocking == []
+
+    def test_ambiguous_contextual_phrase_blocks_instead_of_guessing(self):
+        text = "他对厄特森先生的无知。他对厄特森先生的无知。"
+        source = "his ignorance of Mr. Hyde"
+        repaired, changes, blocking = _br_plan_source_anchored_contextual_names(
+            text, source=source)
+        assert repaired == text and changes == []
+        assert blocking and blocking[0]["kind"] == "source_anchored_name_repair_ambiguous"
 
     def test_sentence_context_keeps_a_legitimate_paul_mention(self):
         text = "保罗看了看雷托公爵身后的白墙，又低头看向桌面。"

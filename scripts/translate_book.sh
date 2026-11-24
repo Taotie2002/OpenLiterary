@@ -749,7 +749,8 @@ except Exception:
         fi
         # 规范章节标题：每章统一生成单一 H1，去除 chunk 内嵌的错位/无 # 标题
         # 经循环 stdout 写出（与 python 共用同一重定向 fd，避免 >> 被 > 覆盖）
-        # Round 119 T5: 默认双语制式（中文主标题＋原文括注），见 config.book.chapter_titles
+        # Round 119 T5: 默认 auto（编号章节双语；命名标题无可验证中译时保留源 H1），
+        # 见 config.book.chapter_titles
         local ch_head=""
         ch_head=$("$PYTHON" -c "from src.book_lint import chapter_heading; print(chapter_heading('$PROJECT_ROOT', '$ch_id'))" 2>/dev/null) || true
         [[ -z "$ch_head" ]] && ch_head=$(chapter_title "$ch_id")
