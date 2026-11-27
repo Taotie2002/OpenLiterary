@@ -542,7 +542,8 @@ def build_section_2() -> str:
     # 然后是 class 和 helper 函数（Round 129: 增加配额降级包装器与拆分后的构建函数）
     classes = [extract_class(src, c) for c in [
         "QuotaExhaustedError", "UpstreamUnavailableError",
-        "ContentSensitiveError", "LLMAdapter", "MockLLMAdapter",
+        "ContentSensitiveError", "CompletionBudgetExhaustedError",
+        "ReasoningExhaustedError", "LLMAdapter", "MockLLMAdapter",
         "OpenAICompatibleAdapter", "FallbackRoleAdapter",
     ]]
     helpers = [extract_function(src, f) for f in [
@@ -627,7 +628,8 @@ def build_section_5b() -> str:
     import ast as _ast
     tree = _ast.parse(src)
     # 顶层常量 + 函数定义
-    for name in ("_CATEGORY_SYNONYMS", "_normalize_category", "extract_reject_categories", "case_insensitive_find"):
+    for name in ("_CATEGORY_SYNONYMS", "_normalize_category", "extract_reject_categories",
+                 "case_insensitive_find", "_DEHYPHEN_MARK_RE", "strip_dehyphen_marks"):
         snippet = extract_constant(src, name).rstrip("\n")
         if not snippet:
             for node in tree.body:
@@ -1164,6 +1166,7 @@ _SRC_SUBMODULES = {
         "get_llm_client", "get_llm_client_for_task", "get_role_model_name", "get_task_extra_body",
         "robust_json_loads", "_build_role_client", "_client_instances",
         "ContentSensitiveError", "UpstreamUnavailableError",
+        "CompletionBudgetExhaustedError", "ReasoningExhaustedError",
         "_is_upstream_unavailable_error", "_is_local_request_config_error",
         "_local_request_config_message",
     ],
@@ -1178,6 +1181,8 @@ _SRC_SUBMODULES = {
         "entity_source_name_in_text",
         # Round 133b: span 版原语 + 共享边界正则（别名吞并抑制）
         "entity_source_name_spans", "_entity_boundary_pattern",
+        # Round 166: EPUB soft-hyphen marker normalization (Feyd-?Rautha).
+        "strip_dehyphen_marks", "_DEHYPHEN_MARK_RE",
     ],
 
     "src.utils.chunker": ["SmartChunker"],
@@ -1201,6 +1206,7 @@ _SRC_SUBMODULES = {
         "decision_alias_conflicts_with_owner", "decision_alias_belongs_to_owner",
         "canonical_identity_tokens", "canonical_names_related",
         "canonical_variant_forms_related", "is_cross_person_canonical_variant",
+        "canonical_tokens", "_NAME_SEP_CHARS",
         "filter_entity_variant_names",
         "_variant_filter_context", "_alias_norm", "ensure_entity_alias_columns",
         "_entity_type_is_person_like", "_canonical_name_index",
@@ -1327,7 +1333,8 @@ _SRC_SUBMODULES = {
         "profile_notes_hash", "profile_fingerprint", "registry_rows",
         "rows_fingerprint", "decision_db_fingerprint",
         "profile_source_freshness", "graph_freshness", "eval_freshness",
-        "load_story_graph_checked",
+        "load_story_graph_checked", "workflow_source_freshness",
+        "decision_source_freshness",
     ],
     "src.story_graph_query": [
         "QUERY_VERSION", "DEFAULT_TOP_K", "DEFAULT_MAX_HOPS",
@@ -1346,6 +1353,7 @@ _SRC_SUBMODULES = {
         "load_pending_context", "classify_pending_row",
         "classify_pending_snapshot", "pending_report_markdown",
         "audit_pending_backtracks", "apply_pending_backtrack_reconcile",
+        "_source_phrase_spans", "_delete_pending_row_if_unchanged",
     ],
     "src.name_only_fastpath": [
         "audit_name_only_fastpath", "apply_name_only_fastpath",
@@ -1403,10 +1411,11 @@ _SRC_SUBMODULES = {
         "build_deep_merge_prompt", "parse_deep_merge_response",
         "build_chapter_digests", "derive_profile_digests",
         "build_deep_profile", "profile_to_style_guide", "save_profile",
-        "load_profile", "profile_is_deep", "summary_line", "generate_book_profile",
+        "bind_profile_source_inputs", "load_profile", "profile_is_deep",
+        "summary_line", "generate_book_profile",
     ],
     "src.recalibrate": [
-        "run_recalibrate_critic",
+        "run_recalibrate_critic", "critic_evidence_state",
     ],
     "src.proofread": [
         "SCHEMA_VERSION", "REPORT_NAME", "proofread_book",
@@ -1575,6 +1584,7 @@ def build_section_13() -> str:
             "_NOTE_TITLE_RE", "_NUM_DEF_RE", "_NUM_DEF_START_RE", "_PAREN_DEF_RE",
             "_QUOTED_TERM_RE", "_SEP_LINE_RE", "_SUPER", "_SUP_DEF_RE",
             "_SUP_REF_RE", "_TR_BLOCK_RE", "_PART_HEAD_RE", "_HEADING_STYLE_RE",
+            "_LEADING_TITLE_SEP_RE",
             "_NOTE_MERGE_STOP", "_audit_text", "_book_style_config",
             "_BOOK_GENERIC_TITLE_RE", "_BOOK_NON_TITLE_RE", "_BOOK_FILENAME_MAX",
             "_natural_name_key", "_clean_book_title", "_safe_book_filename",
@@ -1961,6 +1971,120 @@ def _shimmed_src_modules(source: str) -> set[str]:
     return modules
 
 
+def _shimmed_src_symbols(source: str) -> dict[str, set[str]]:
+    """Return ``module -> exported symbols`` for every generated shim table.
+
+    ``_shimmed_src_modules`` only proves that a module key exists.  A module
+    entry can still omit a function that a function-local ``from src.X import
+    name`` needs; in standalone mode that becomes an ImportError even though
+    the module itself is registered.  Parse every ``src.*`` dict whose value is
+    a literal list/tuple/set and collect the declared symbols.
+    """
+    tree = ast.parse(source, filename=str(OUTPUT))
+    symbols: dict[str, set[str]] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Dict):
+            continue
+        for key, value in zip(node.keys, node.values):
+            if not (isinstance(key, ast.Constant)
+                    and isinstance(key.value, str)
+                    and key.value.startswith("src.")):
+                continue
+            if not isinstance(value, (ast.List, ast.Tuple, ast.Set)):
+                continue
+            for item in value.elts:
+                if isinstance(item, ast.Constant) and isinstance(item.value, str):
+                    symbols.setdefault(key.value, set()).add(item.value)
+    return symbols
+
+
+def _top_level_global_names(source: str) -> set[str]:
+    """Return module-level names defined or imported by the snapshot."""
+    tree = ast.parse(source, filename=str(OUTPUT))
+    names: set[str] = set()
+
+    def _add_target(target: ast.AST) -> None:
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for element in target.elts:
+                _add_target(element)
+        elif isinstance(target, ast.Starred):
+            _add_target(target.value)
+
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                _add_target(target)
+        elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+            _add_target(node.target)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                names.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name != "*":
+                    names.add(alias.asname or alias.name)
+    return names
+
+
+def find_uncovered_lazy_src_symbols(
+    source: str,
+) -> list[tuple[str, str, int, bool]]:
+    """Find function-local imports missing from a registered module's shim.
+
+    Returns ``(module, symbol, line, is_global)``.  ``is_global`` means the
+    symbol is already defined at snapshot module level, so the shim *could*
+    expose it and its absence is a real standalone ImportError.  Symbols that
+    are absent from both the shim and module globals are reported separately:
+    they are usually guarded by an ``except ImportError`` fallback and must not
+    fail an otherwise valid build.
+    """
+    shimmed = _shimmed_src_symbols(source)
+    globals_ = _top_level_global_names(source)
+    hits: set[tuple[str, str, int, bool]] = set()
+
+    class _Visitor(ast.NodeVisitor):
+        def __init__(self) -> None:
+            self.function_depth = 0
+
+        def _visit_function(self, node: ast.AST) -> None:
+            self.function_depth += 1
+            self.generic_visit(node)
+            self.function_depth -= 1
+
+        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+            self._visit_function(node)
+
+        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+            self._visit_function(node)
+
+        def visit_Lambda(self, node: ast.Lambda) -> None:
+            self._visit_function(node)
+
+        def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+            if (self.function_depth <= 0 or not node.module
+                    or node.level or not node.module.startswith("src.")):
+                return
+            module = node.module
+            exported = shimmed.get(module)
+            if exported is None:
+                # Module-level coverage is reported by
+                # find_uncovered_lazy_src_imports; do not duplicate it here.
+                return
+            for alias in node.names:
+                if alias.name == "*" or alias.name in exported:
+                    continue
+                hits.add((module, alias.name, int(node.lineno or 0),
+                          alias.name in globals_))
+            self.generic_visit(node)
+
+    _Visitor().visit(ast.parse(source, filename=str(OUTPUT)))
+    return sorted(hits, key=lambda item: (item[2], item[0], item[1]))
+
+
 def find_uncovered_lazy_src_imports(source: str) -> list[tuple[str, int]]:
     """Find function-local ``from src.X import ...`` modules without a shim.
 
@@ -2049,6 +2173,29 @@ def validate_generated(source: str, verbose: bool = True) -> bool:
             print(f"   - L{line}: {module}", file=sys.stderr)
     elif verbose:
         print("✅ 单体快照惰性 src.* 导入: 全部有 shim")
+
+    symbol_gaps = find_uncovered_lazy_src_symbols(source)
+    hard_symbol_gaps = [item for item in symbol_gaps if item[3]]
+    soft_symbol_gaps = [item for item in symbol_gaps if not item[3]]
+    if hard_symbol_gaps:
+        ok = False
+        print(
+            f"❌ 单体快照惰性 src.* 符号 shim 缺口: {len(hard_symbol_gaps)} 处"
+            "（符号已在单体全局定义，但对应模块 shim 未注册；standalone 会 ImportError）",
+            file=sys.stderr,
+        )
+        for module, symbol, line, _is_global in hard_symbol_gaps[:20]:
+            print(f"   - L{line}: from {module} import {symbol}", file=sys.stderr)
+    if soft_symbol_gaps:
+        print(
+            f"⚠️ 单体快照惰性 src.* 符号: {len(soft_symbol_gaps)} 处符号缺席；"
+            "调用处必须自带 ImportError fallback",
+            file=sys.stderr,
+        )
+        for module, symbol, line, _is_global in soft_symbol_gaps[:20]:
+            print(f"   - L{line}: from {module} import {symbol}", file=sys.stderr)
+    if not hard_symbol_gaps and not soft_symbol_gaps and verbose:
+        print("✅ 单体快照惰性 src.* 符号 shim: 全部覆盖")
     return ok
 
 

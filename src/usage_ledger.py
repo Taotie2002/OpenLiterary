@@ -19,7 +19,7 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 
 USAGE_LEDGER_SCHEMA_VERSION = 1
@@ -229,6 +229,10 @@ def record_llm_call(
     status: str = "ok",
     http_status: Any = None,
     latency_ms: Any = None,
+    finish_reason: Any = None,
+    reasoning_chars: Any = None,
+    content_chars: Any = None,
+    error_class: str = "",
     prompt: Any = None,
     response: Any = None,
     effort: Any = None,
@@ -316,6 +320,14 @@ def record_llm_call(
         "status": str(status or ""),
         "http_status": _usage_optional_int(http_status),
         "latency_ms": _usage_optional_int(latency_ms),
+        # Additive fields (schema v1 stays readable): a 200 response can fail
+        # after consuming the completion budget.  Without finish_reason and
+        # reasoning/content lengths the ledger cannot distinguish "model
+        # refused" from "reasoning consumed every completion token".
+        "finish_reason": str(finish_reason) if finish_reason is not None else None,
+        "reasoning_chars": _usage_optional_int(reasoning_chars),
+        "content_chars": _usage_optional_int(content_chars),
+        "error_class": str(error_class or ""),
         "question_count": _usage_optional_int(question_count),
         "prompt_sha256": prompt_sha,
         "prompt_chars": prompt_chars,
@@ -535,6 +547,8 @@ def reconcile_usage_ledger(
     root: Optional[Path] = None,
     ledger_path: Optional[Path] = None,
     require_critic: bool = False,
+    require_identified_critic: bool = False,
+    critic_chunk_ids: Optional[Sequence[str]] = None,
     chapter_id: str = "",
     chunk_id: str = "",
     run_id: str = "",
@@ -544,6 +558,10 @@ def reconcile_usage_ledger(
     chapter_id = str(chapter_id or "").strip()
     chunk_id = str(chunk_id or "").strip()
     run_id = str(run_id or "").strip()
+    critic_ids = {
+        str(value).strip() for value in (critic_chunk_ids or [])
+        if str(value).strip()
+    }
     for name, value in (("chapter_id", chapter_id), ("chunk_id", chunk_id),
                         ("run_id", run_id)):
         if value and not _USAGE_SCOPE_ID_RE.fullmatch(value):
@@ -582,6 +600,7 @@ def reconcile_usage_ledger(
             by_chunk.setdefault(row_chunk_id, []).append(row)
 
     critic_reports = 0
+    critic_identified_reports = 0
     critic_covered = 0
     critic_mismatches: List[Dict[str, Any]] = []
     output_root = root / "output"
@@ -595,18 +614,22 @@ def reconcile_usage_ledger(
         report_chunk_id = report_path.name[: -len("_critic_report.json")]
         if chunk_id and report_chunk_id != chunk_id:
             continue
+        if critic_ids and report_chunk_id not in critic_ids:
+            continue
         critic_reports += 1
         try:
             report = json.loads(report_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             warnings.append(f"critic 报告不可读: {report_path}")
             continue
+        diag = report.get("_backend_diagnostics") or {}
+        expected_logical_id = str(diag.get("logical_call_id") or "")
+        if expected_logical_id:
+            critic_identified_reports += 1
         rows = by_chunk.get(report_chunk_id) or []
         if not rows:
             warnings.append(f"{report_chunk_id}: ledger 无当前可核对的 System One 记录")
             continue
-        diag = report.get("_backend_diagnostics") or {}
-        expected_logical_id = str(diag.get("logical_call_id") or "")
         if not expected_logical_id:
             warnings.append(
                 f"{report_chunk_id}: critic 报告缺少 logical_call_id，不能证明与账本同源"
@@ -641,9 +664,12 @@ def reconcile_usage_ledger(
             })
     if critic_mismatches:
         failures.append(f"{len(critic_mismatches)} 个 critic 报告的 token 与账本不一致")
-    if require_critic and critic_covered < critic_reports:
+    coverage_denominator = (
+        critic_identified_reports if require_identified_critic else critic_reports
+    )
+    if require_critic and critic_covered < coverage_denominator:
         failures.append(
-            f"critic 账本覆盖率不足: {critic_covered}/{critic_reports}"
+            f"critic 账本覆盖率不足: {critic_covered}/{coverage_denominator}"
         )
 
     return {
@@ -653,10 +679,13 @@ def reconcile_usage_ledger(
         "filters": {
             "chapter_id": chapter_id, "chunk_id": chunk_id, "run_id": run_id,
             "require_critic": bool(require_critic),
+            "require_identified_critic": bool(require_identified_critic),
+            "critic_chunk_ids": sorted(critic_ids),
         },
         "ledger_stats": stats,
         "provider_usage_calls": len(provider_rows),
         "critic_reports": critic_reports,
+        "critic_identified_reports": critic_identified_reports,
         "critic_covered": critic_covered,
         "critic_mismatches": critic_mismatches[:50],
         "failures": failures,

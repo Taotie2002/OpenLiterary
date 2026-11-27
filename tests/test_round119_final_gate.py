@@ -13,7 +13,9 @@ fallback 放行（return True），merge 不检查状态，97/126 DIRTY 直接�
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import sqlite3
 
 from src.core.scheduler import TaskScheduler
 from src.pipeline import TranslationPipeline, run_final_gate
@@ -28,11 +30,35 @@ def _mk_project(tmp_path, tasks, finals, merged=_CLEAN, audit=_AUDIT_PASS,
     db = tmp_path / "db"
     db.mkdir(exist_ok=True)
     sched = TaskScheduler(db_path=str(db / "workflow.db"))
+    chapter_chunks = {}
     for cid, ch, st in tasks:
+        chapter_chunks.setdefault(ch, []).append(cid)
         sched.conn.execute(
             "INSERT INTO chunk_tasks (chunk_id, chapter_id, text_content, state) "
             "VALUES (?,?,?,?)", (cid, ch, "src " + cid, st))
     sched.conn.commit()
+    # Round 165 gate ⑮/⑯/⑰ fixtures: a minimal project must still carry the
+    # current source bytes, a matching profile, and a Decision DB.  Production
+    # gate semantics are not relaxed for tests.
+    input_dir = tmp_path / "input"
+    input_dir.mkdir(exist_ok=True)
+    generation_chapters = {}
+    for ch, chunk_ids in chapter_chunks.items():
+        text = "\n\n".join("src " + cid for cid in chunk_ids)
+        (input_dir / f"{ch}.md").write_text(text, encoding="utf-8")
+        generation_chapters[ch] = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    (input_dir / "book_profile.json").write_text(json.dumps({
+        "generation": {"inputs": {"chapters": generation_chapters}},
+    }, ensure_ascii=False), encoding="utf-8")
+    ddb = sqlite3.connect(str(db / "decision_db.sqlite"))
+    try:
+        ddb.execute(
+            "CREATE TABLE decision_db (id INTEGER PRIMARY KEY, source_key TEXT, "
+            "translation TEXT)"
+        )
+        ddb.commit()
+    finally:
+        ddb.close()
     out = tmp_path / "output"
     for ch, cid, text in finals:
         d = out / ch
@@ -54,8 +80,7 @@ def _mk_project(tmp_path, tasks, finals, merged=_CLEAN, audit=_AUDIT_PASS,
     (out / "QA_REPORT.md").write_text(
         "# 译文质量验收报告 (QA Report)\n\n" + qa, encoding="utf-8")
     if audit is not None:
-        (tmp_path / "input").mkdir(exist_ok=True)
-        (tmp_path / "input" / "_conversion_audit.md").write_text(audit, encoding="utf-8")
+        (input_dir / "_conversion_audit.md").write_text(audit, encoding="utf-8")
     d01 = out / "ch01"
     d01.mkdir(exist_ok=True)
     for i in range(backups):

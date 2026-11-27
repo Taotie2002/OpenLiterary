@@ -26,7 +26,8 @@ QUOTE_CHARS_CLOSE = "\u201d\u2019\u300d\u300f"  # ” ’ 」 』
 
 
 class SmartChunker:
-    def __init__(self, soft_limit: int = None, hard_limit: int = None):
+    def __init__(self, soft_limit: int = None, hard_limit: int = None,
+                 verbose: bool = True):
         """
         :param soft_limit: 软切分阈值（字符数）。达到此值且对话闭合时切分。
         :param hard_limit: 强制切分阈值。极端防错机制，超过此值即使对话未闭合也强制切分。
@@ -34,6 +35,7 @@ class SmartChunker:
         chunker_cfg = _config.chunker
         self.soft_limit = soft_limit if soft_limit is not None else chunker_cfg.get("soft_limit", 1000)
         self.hard_limit = hard_limit if hard_limit is not None else chunker_cfg.get("hard_limit", 2500)
+        self.verbose = bool(verbose)
 
         # 匹配 Markdown 一级边界：标题 (#) 或场景转场 (***, ---)
         self.scene_break_pattern = re.compile(r'^(#+|\*\*\*|---)\s*')
@@ -103,7 +105,8 @@ class SmartChunker:
                     _reset_quote_state()
                 # 硬边界：字数超限
                 elif current_len >= self.hard_limit:
-                    print(f"⚠️ 触发硬切分保护 (长度: {current_len})，可能存在未闭合引号。")
+                    if self.verbose:
+                        print(f"⚠️ 触发硬切分保护 (长度: {current_len})，可能存在未闭合引号。")
                     chunks.append("\n\n".join(current_chunk))
                     current_chunk = []
                     current_len = 0

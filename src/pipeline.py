@@ -34,7 +34,11 @@ from src.utils.llm_adapter import (
     robust_json_loads,
     _map_effort_for_fallback,
 )
-from src.utils.text_match import entity_source_name_in_text, entity_source_name_spans
+from src.utils.text_match import (
+    entity_source_name_in_text,
+    entity_source_name_spans,
+    strip_dehyphen_marks,
+)
 from src.agents.reference_agent import ReferenceAgent
 from src.agents.rewriter_agent import LiteraryRewriterAgent
 from src.agents.critic_agent import CriticAgent
@@ -811,7 +815,10 @@ class TranslationPipeline:
         # an uncovered pun.  Normalize whitespace only for this
         # substring probe -- the original source is passed to translation
         # unchanged.
-        src_lower = re.sub(r"\s+", " ", str(source_text or "")).lower()
+        src_lower = re.sub(
+            r"\s+", " ",
+            strip_dehyphen_marks(str(source_text or "")),
+        ).lower()
         n = 0
         for item in watch:
             if not isinstance(item, dict):
@@ -875,7 +882,10 @@ class TranslationPipeline:
             pass
         guide = getattr(self, "style_guide", None)
         if isinstance(guide, dict) and source_text:
-            src_lower = re.sub(r"\s+", " ", str(source_text or "")).lower()
+            src_lower = re.sub(
+                r"\s+", " ",
+                strip_dehyphen_marks(str(source_text or "")),
+            ).lower()
             for item in (guide.get("pun_watchlist") or []):
                 if not isinstance(item, dict):
                     continue
@@ -6566,9 +6576,13 @@ def run_final_gate(
        运行日志封存证据均可从当前磁盘复算一致
     ⑬ pending_backtrack 不变量：不存在未解释的 outstanding/blocked/orphan；
        covered/satisfied 也必须由受控路径消费
-    ⑭ LLM 使用账本：凡 critic 报告记录了 System One logical_call_id 的，
-        必须能在 append-only 账本中核到同源 token 记录（防止成本与校准
-        证据链静默断裂）
+    ⑭ LLM 使用账本：当前 workflow 任务内的 critic 报告若记录了 System One
+        logical_call_id，必须能在 append-only 账本中核到同源 token 记录
+        （防止成本与校准证据链静默断裂）
+    ⑮ 工作队列源文一致性：按当前 input/ 重新切分，逐块核对 workflow.db
+        的 text_content；章号复用不得把旧书 COMPLETED 当作新书已完成
+    ⑯ 风格剖面新鲜度：profile 必须记录并匹配当前全书章源哈希
+    ⑰ 决策源文出处：Decision DB 的 source_key 必须仍存在于当前书源中
     任一为红 → ok=False（translate_book.sh 以非零退出中止 / ⛔）。
     """
     root = Path(project_root) if project_root else Path(__file__).resolve().parent.parent
@@ -6792,7 +6806,6 @@ def run_final_gate(
     _evidence_errors = []
     _calibrated_n = 0
     _multi_batch_calibrated = 0
-    _usage_diag_candidates = 0
     _critic_evidence_error = None
     try:
         from src.recalibrate import critic_evidence_state as _critic_evidence_state
@@ -6820,8 +6833,6 @@ def run_final_gate(
         _bp = str((_report or {}).get("_backend_path") or "unknown")
         _backend_counts[_bp] = _backend_counts.get(_bp, 0) + 1
         _diag = (_report or {}).get("_backend_diagnostics") or {}
-        if str(_diag.get("logical_call_id") or "").strip():
-            _usage_diag_candidates += 1
         if _critic_evidence_state is not None:
             try:
                 _evidence = _critic_evidence_state(
@@ -6874,16 +6885,25 @@ def run_final_gate(
     # ⑭ 成本账本同源性：System One 报告一旦带有 logical_call_id，就必须在
     # append-only 账本中存在同 id 的 provider_usage 记录。该检查不替代译审
     # 质量判定，只保证“零人工审核”下不会有整本成本与调用证据静默丢失。
+    # 只要存在当前任务就执行核验：任务内没有 logical_call_id 的历史报告
+    # 进入 warning、不进入覆盖率分母，避免“整章都缺字段”时静默绕过 ⑭。
     _usage_enforce = bool(gate_cfg.get("enforce_usage_ledger", True))
-    if _usage_diag_candidates:
+    if task_ids:
         try:
             from src.usage_ledger import reconcile_usage_ledger as _reconcile_usage
-            _usage_rec = _reconcile_usage(root=root, require_critic=True)
+            _usage_rec = _reconcile_usage(
+                root=root,
+                require_critic=True,
+                require_identified_critic=True,
+                critic_chunk_ids=[_cid for _ch, _cid in task_ids],
+            )
             _usage_summary = {
                 "ok": bool(_usage_rec.get("ok")),
                 "provider_calls": int(_usage_rec.get("provider_usage_calls") or 0),
                 "critic_covered": int(_usage_rec.get("critic_covered") or 0),
                 "critic_reports": int(_usage_rec.get("critic_reports") or 0),
+                "critic_identified_reports": int(
+                    _usage_rec.get("critic_identified_reports") or 0),
                 "warning_count": int(_usage_rec.get("warning_count") or 0),
                 "failures": list(_usage_rec.get("failures") or [])[:5],
                 "warnings": list(_usage_rec.get("warnings") or [])[:5],
@@ -6893,7 +6913,8 @@ def run_final_gate(
                 _msg = (
                     "⑭ LLM 使用账本未闭环: "
                     f"critic 覆盖 {_usage_summary['critic_covered']}/"
-                    f"{_usage_summary['critic_reports']}, "
+                    f"{_usage_summary['critic_identified_reports']}"
+                    f"（任务内报告 {_usage_summary['critic_reports']}）, "
                     f"provider_calls={_usage_summary['provider_calls']}, "
                     f"warnings={_usage_summary['warning_count']}"
                 )
@@ -7169,6 +7190,89 @@ def run_final_gate(
         stats["pending_backtrack"] = {"error": str(_pb_exc)}
         failures.append(f"⑬ pending_backtrack 审计异常: {_pb_exc}")
 
+    _gate_input_chapters = sorted((root / "input").glob("ch*.md"))
+
+    # ⑮ 章号复用防线：直接重算当前 input 的 chunk 契约，与 workflow.db 逐块比对。
+    try:
+        from src.artifact_freshness import workflow_source_freshness
+        _wf_cfg = _config.chunker
+        _wf = workflow_source_freshness(
+            db_file, root / "input",
+            soft_limit=_wf_cfg.get("soft_limit", 1000),
+            hard_limit=_wf_cfg.get("hard_limit", 2500),
+        )
+        _wf_details = _wf.get("details") or {}
+        _wf_counts = _wf_details.get("counts") or {}
+        stats["workflow_source"] = {
+            "status": _wf.get("status"),
+            "reasons": _wf.get("reasons") or [],
+            **{k: int(v or 0) for k, v in _wf_counts.items()},
+        }
+        if not _gate_input_chapters:
+            # Minimal unit fixtures and uninitialised projects have no book
+            # source; there is no identity contract to compare.
+            stats["workflow_source"] = {"status": "not_applicable", **{
+                k: int(v or 0) for k, v in _wf_counts.items()}}
+        elif not _wf.get("ok"):
+            _bad = (_wf_details.get("mismatched_chunks") or [])[:8]
+            _bad_ids = [f"{x.get('chunk_id')}({x.get('reason')})" for x in _bad]
+            failures.append(
+                "⑮ workflow.db 与当前章源不一致: "
+                f"mismatch={_wf_counts.get('mismatched', 0)}, "
+                f"missing={_wf_counts.get('missing', 0)}, "
+                f"extra={_wf_counts.get('extra', 0)}, "
+                f"extra_chapters={_wf_details.get('extra_chapters') or []}; "
+                f"样例={_bad_ids}"
+            )
+    except Exception as _wf_exc:
+        stats["workflow_source"] = {"error": str(_wf_exc)}
+        failures.append(f"⑮ 工作队列源文一致性核验异常: {_wf_exc}")
+
+    # ⑯ 风格剖面必须绑定当前全书，不得沿用上一本书的 profile。
+    try:
+        from src.artifact_freshness import profile_source_freshness
+        from src.style_profiler import load_profile
+        _profile_path = root / "input" / "book_profile.json"
+        _profile = load_profile(_profile_path) if _profile_path.exists() else None
+        _pf = profile_source_freshness(_profile, root)
+        stats["profile_source"] = {
+            "status": (_pf.get("status") if _gate_input_chapters
+                       else "not_applicable"),
+            "reasons": _pf.get("reasons") or [] if _gate_input_chapters else [],
+            "details": _pf.get("details") or {},
+        }
+        if _gate_input_chapters and not _pf.get("ok"):
+            failures.append(
+                "⑯ 风格剖面与当前章源不匹配: "
+                f"status={_pf.get('status')}, reasons={_pf.get('reasons')}; "
+                "先重跑 style-profile --force"
+            )
+    except Exception as _pf_exc:
+        stats["profile_source"] = {"error": str(_pf_exc)}
+        failures.append(f"⑯ 风格剖面新鲜度核验异常: {_pf_exc}")
+
+    # ⑰ Decision DB 是全书硬事实源；源键已不在当前书中的条目属于跨书残留。
+    try:
+        from src.artifact_freshness import decision_source_freshness
+        _ds = decision_source_freshness(
+            root / "db" / "decision_db.sqlite", root / "input")
+        _ds_details = _ds.get("details") or {}
+        stats["decision_source"] = {
+            "status": _ds.get("status"),
+            "reasons": _ds.get("reasons") or [],
+            "absent": int(_ds_details.get("absent_count") or 0),
+        }
+        _decision_db_exists = (root / "db" / "decision_db.sqlite").exists()
+        if _gate_input_chapters and _decision_db_exists and not _ds.get("ok"):
+            _sample = [str(x.get("id")) for x in (_ds_details.get("absent") or [])[:8]]
+            failures.append(
+                "⑰ Decision DB 存在当前书源中找不到的 source_key: "
+                f"{_ds_details.get('absent_count', 0)} 条；样例 id={_sample}"
+            )
+    except Exception as _ds_exc:
+        stats["decision_source"] = {"error": str(_ds_exc)}
+        failures.append(f"⑰ 决策源文出处核验异常: {_ds_exc}")
+
     if stats["tasks"] == 0 and db_file.exists():
         failures.append("① workflow.db 无任务行（未 init？）")
 
@@ -7245,9 +7349,29 @@ def run_final_gate(
         print(f"  ⑭ 使用账本: 异常 {_ul_stats['error']}")
     elif _ul_stats:
         print(f"  ⑭ 使用账本: critic={_ul_stats.get('critic_covered', 0)}/"
-              f"{_ul_stats.get('critic_reports', 0)}, "
+              f"{_ul_stats.get('critic_identified_reports', 0)}"
+              f"（任务内报告 {_ul_stats.get('critic_reports', 0)}）, "
               f"provider_calls={_ul_stats.get('provider_calls', 0)}, "
               f"warnings={_ul_stats.get('warning_count', 0)}")
+    _ws = stats.get("workflow_source") or {}
+    if _ws.get("error"):
+        print(f"  ⑮ 工作队列源文: 异常 {_ws['error']}")
+    else:
+        print(f"  ⑮ 工作队列源文: status={_ws.get('status', '-')}, "
+              f"mismatch={_ws.get('mismatched', 0)}, missing={_ws.get('missing', 0)}, "
+              f"extra={_ws.get('extra', 0)}")
+    _pfs = stats.get("profile_source") or {}
+    if _pfs.get("error"):
+        print(f"  ⑯ 风格剖面: 异常 {_pfs['error']}")
+    else:
+        print(f"  ⑯ 风格剖面: status={_pfs.get('status', '-')}, "
+              f"reasons={_pfs.get('reasons') or []}")
+    _dss = stats.get("decision_source") or {}
+    if _dss.get("error"):
+        print(f"  ⑰ 决策源文: 异常 {_dss['error']}")
+    else:
+        print(f"  ⑰ 决策源文: status={_dss.get('status', '-')}, "
+              f"absent={_dss.get('absent', 0)}")
     for f in failures:
         print(f"  ❌ {f}")
     if result["ok"]:

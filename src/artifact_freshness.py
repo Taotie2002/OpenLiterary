@@ -19,7 +19,9 @@ them as current delivery evidence.  Every result is a structured dict with
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
+import unicodedata
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -67,6 +69,249 @@ def chapter_manifest(input_dir: Path) -> Dict[str, Dict[str, Any]]:
 def chapter_hash_map(input_dir: Path) -> Dict[str, str]:
     """Compact ``chapter_id -> sha256`` map used by profile/graph artifacts."""
     return {cid: rec["sha256"] for cid, rec in chapter_manifest(input_dir).items()}
+
+
+def normalize_source_for_match(text: str) -> str:
+    """Normalize source prose for deterministic provenance comparisons.
+
+    This intentionally changes only representation, never word identity:
+    Unicode compatibility forms, smart punctuation, soft hyphens/BOMs and
+    whitespace are folded.  It is used to decide whether a Decision DB source
+    key still has an observable origin in the current book.
+    """
+    value = unicodedata.normalize("NFKC", str(text or "")).casefold()
+    value = (value.replace("’", "'").replace("‘", "'")
+                  .replace("“", '"').replace("”", '"')
+                  .replace("–", "-").replace("—", "-")
+                  .replace("‐", "-").replace("‑", "-"))
+    value = value.replace("\u00ad", "").replace("\ufeff", "")
+    # EPUB soft-hyphen markers (``Feyd-?Rautha``) are representation, not word
+    # identity; fold them before provenance comparison so a canonical Decision
+    # key is not reported as cross-book residue.
+    value = re.sub(r"-\?|\?-", "-", value)
+    return re.sub(r"\s+", " ", value).strip()
+
+
+def workflow_source_freshness(
+    workflow_db: Path,
+    input_dir: Path,
+    *,
+    soft_limit: Optional[int] = None,
+    hard_limit: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Recompute chapter chunking and compare it byte-for-byte with the DB rows.
+
+    Chapter IDs are reusable labels, not book identity.  A stale ``COMPLETED``
+    row under the same ``chNN_chunkNNN`` must never be accepted as current source
+    merely because its ID survived a new split.  This check is the authority for
+    "the task queue still belongs to the bytes under ``input/``".
+    """
+    from src.utils.chunker import SmartChunker
+
+    db_path = Path(workflow_db)
+    in_dir = Path(input_dir)
+    if not db_path.exists():
+        return _result(False, "missing", ["workflow_db_missing"],
+                       actual={"path": str(db_path)})
+    con = None
+    has_source_sha256 = False
+    try:
+        con = sqlite3.connect(str(db_path))
+        con.row_factory = sqlite3.Row
+        columns = {
+            str(column[1]) for column in con.execute(
+                "PRAGMA table_info(chunk_tasks)").fetchall()
+        }
+        has_source_sha256 = "source_sha256" in columns
+        select_columns = "chunk_id, chapter_id, text_content"
+        if has_source_sha256:
+            select_columns += ", source_sha256"
+        rows = con.execute(
+            f"SELECT {select_columns} FROM chunk_tasks"
+        ).fetchall()
+    except sqlite3.Error as exc:
+        return _result(False, "error", [f"workflow_db_unreadable:{exc}"],
+                       actual={"path": str(db_path)})
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except Exception:
+                pass
+
+    chunker = SmartChunker(
+        soft_limit=soft_limit,
+        hard_limit=hard_limit,
+        verbose=False,
+    )
+    rows_by_chapter: Dict[str, Dict[str, Dict[str, str]]] = {}
+    for row in rows:
+        rows_by_chapter.setdefault(str(row["chapter_id"] or ""), {})[
+            str(row["chunk_id"] or "")] = {
+                "text": str(row["text_content"] or ""),
+                "source_sha256": (str(row["source_sha256"] or "")
+                                  if has_source_sha256 else ""),
+            }
+
+    chapter_details: Dict[str, Dict[str, Any]] = {}
+    mismatched: List[Dict[str, Any]] = []
+    missing_chunks: List[str] = []
+    extra_chunks: List[str] = []
+    for path in sorted(in_dir.glob("ch*.md")):
+        cid = path.stem
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            chapter_details[cid] = {"error": f"source_unreadable:{exc}"}
+            mismatched.append({"chapter": cid, "chunk_id": "", "reason": "source_unreadable"})
+            continue
+        chunks = chunker.split_markdown(text)
+        expected = {
+            f"{cid}_chunk{i:03d}": chunk for i, chunk in enumerate(chunks)
+        }
+        actual = rows_by_chapter.get(cid, {})
+        chapter_missing = sorted(set(expected) - set(actual))
+        chapter_extra = sorted(set(actual) - set(expected))
+        chapter_mismatch: List[Dict[str, Any]] = []
+        for chunk_id, expected_text in expected.items():
+            record = actual.get(chunk_id)
+            if record is None:
+                continue
+            got = record["text"]
+            if got != expected_text:
+                item = {
+                    "chapter": cid,
+                    "chunk_id": chunk_id,
+                    "reason": "source_text_changed",
+                    "expected_chars": len(expected_text),
+                    "actual_chars": len(got),
+                    "expected_sha256": sha256_text(expected_text),
+                    "actual_sha256": sha256_text(got),
+                    "expected_preview": expected_text[:120],
+                    "actual_preview": got[:120],
+                }
+                chapter_mismatch.append(item)
+                mismatched.append(item)
+                continue
+            stored_hash = record["source_sha256"]
+            if stored_hash and stored_hash != sha256_text(got):
+                item = {
+                    "chapter": cid,
+                    "chunk_id": chunk_id,
+                    "reason": "source_hash_stale",
+                    "expected_chars": len(expected_text),
+                    "actual_chars": len(got),
+                    "expected_sha256": sha256_text(got),
+                    "actual_sha256": stored_hash,
+                    "expected_preview": expected_text[:120],
+                    "actual_preview": got[:120],
+                }
+                chapter_mismatch.append(item)
+                mismatched.append(item)
+        missing_chunks.extend(chapter_missing)
+        extra_chunks.extend(chapter_extra)
+        chapter_details[cid] = {
+            "expected_chunks": len(expected),
+            "actual_chunks": len(actual),
+            "missing": chapter_missing,
+            "extra": chapter_extra,
+            "mismatch": chapter_mismatch,
+        }
+
+    input_chapters = {p.stem for p in in_dir.glob("ch*.md")}
+    extra_chapters = sorted(set(rows_by_chapter) - input_chapters)
+    reasons: List[str] = []
+    if mismatched:
+        reasons.append("chunk_source_mismatch")
+    if missing_chunks:
+        reasons.append("workflow_chunks_missing")
+    if extra_chunks:
+        reasons.append("workflow_chunks_extra")
+    if extra_chapters:
+        reasons.append("workflow_extra_chapters")
+    if not input_chapters:
+        reasons.append("input_chapters_missing")
+    status = "fresh" if not reasons else "stale"
+    return _result(
+        not reasons,
+        status,
+        reasons,
+        expected={"chapters": sorted(input_chapters)},
+        actual={"chapters": sorted(rows_by_chapter)},
+        details={
+            "chapters": chapter_details,
+            "mismatched_chunks": mismatched,
+            "missing_chunks": missing_chunks,
+            "extra_chunks": extra_chunks,
+            "extra_chapters": extra_chapters,
+            "counts": {
+                "mismatched": len(mismatched),
+                "missing": len(missing_chunks),
+                "extra": len(extra_chunks),
+                "extra_chapters": len(extra_chapters),
+            },
+        },
+    )
+
+
+def decision_source_freshness(
+    decision_db: Path,
+    input_dir: Path,
+) -> Dict[str, Any]:
+    """Verify every Decision DB source key still occurs in the current book.
+
+    Decision rows are global hard facts.  If a row's ``source_key`` occurs
+    nowhere in the current chapter corpus, it is cross-book residue (or a
+    malformed extraction), not a translatable fact for this delivery.
+    """
+    db_path = Path(decision_db)
+    in_dir = Path(input_dir)
+    if not db_path.exists():
+        return _result(False, "missing", ["decision_db_missing"],
+                       actual={"path": str(db_path)})
+    try:
+        corpus = "\n".join(
+            p.read_text(encoding="utf-8")
+            for p in sorted(in_dir.glob("ch*.md"))
+        )
+    except (OSError, UnicodeDecodeError) as exc:
+        return _result(False, "error", [f"input_unreadable:{exc}"])
+    corpus_norm = normalize_source_for_match(corpus)
+    con = None
+    try:
+        con = sqlite3.connect(str(db_path))
+        con.row_factory = sqlite3.Row
+        rows = con.execute(
+            "SELECT id, source_key, translation FROM decision_db ORDER BY id"
+        ).fetchall()
+    except sqlite3.Error as exc:
+        return _result(False, "error", [f"decision_db_unreadable:{exc}"])
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except Exception:
+                pass
+
+    absent: List[Dict[str, Any]] = []
+    for row in rows:
+        key = str(row["source_key"] or "")
+        if not normalize_source_for_match(key):
+            continue
+        if normalize_source_for_match(key) not in corpus_norm:
+            absent.append({
+                "id": int(row["id"]),
+                "source_key": key,
+                "translation": str(row["translation"] or ""),
+            })
+    reasons = ["decision_source_absent"] if absent else []
+    return _result(
+        not absent,
+        "fresh" if not absent else "stale",
+        reasons,
+        actual={"decisions": len(rows), "absent": len(absent)},
+        details={"absent": absent[:50], "absent_count": len(absent)},
+    )
 
 
 def _canonical_note(note: Dict[str, Any]) -> Dict[str, Any]:

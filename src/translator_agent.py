@@ -472,6 +472,63 @@ class ContentSensitiveError(RuntimeError):
 
 
 
+class CompletionBudgetExhaustedError(RuntimeError):
+    """The provider stopped because the completion budget was consumed.
+
+    ``max_tokens`` is a *completion* budget: it includes hidden reasoning and
+    the visible answer.  A 200 response can therefore contain a valid message
+    with an empty body and ``finish_reason=length``.  Callers need a machine
+    readable diagnosis so they can lower effort once instead of treating the
+    call as an opaque network failure.
+    """
+
+    error_class = "completion_budget_exhausted"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        model: str = "",
+        effort: Optional[str] = None,
+        max_tokens: Any = None,
+        input_tokens: Any = None,
+        output_tokens: Any = None,
+        finish_reason: Any = None,
+        reasoning_chars: int = 0,
+        content_chars: int = 0,
+    ):
+        super().__init__(message)
+        self.model = str(model or "")
+        self.effort = str(effort) if effort is not None else None
+        self.max_tokens = max_tokens
+        self.input_tokens = input_tokens
+        self.output_tokens = output_tokens
+        self.finish_reason = str(finish_reason) if finish_reason is not None else ""
+        self.reasoning_chars = int(reasoning_chars or 0)
+        self.content_chars = int(content_chars or 0)
+
+    def diagnostics(self) -> Dict[str, Any]:
+        return {
+            "error_class": self.error_class,
+            "model": self.model,
+            "effort": self.effort,
+            "max_tokens": self.max_tokens,
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+            "finish_reason": self.finish_reason,
+            "reasoning_chars": self.reasoning_chars,
+            "content_chars": self.content_chars,
+        }
+
+
+
+class ReasoningExhaustedError(CompletionBudgetExhaustedError):
+    """Reasoning consumed the completion budget and left no usable answer."""
+
+    error_class = "reasoning_exhausted"
+
+
+
 class LLMAdapter(ABC):
     """大语言模型调用基类"""
     def __init__(self):
@@ -714,6 +771,12 @@ class OpenAICompatibleAdapter(LLMAdapter):
         # Round 117: thinking 模式审计轨迹（reasoning_content 不混入主输出）
         self.last_reasoning = ""
         self.last_reasoning_only = False
+        # Round 165: machine-readable finish/budget diagnostics.  These are
+        # copied into the usage ledger and persisted by retry-aware callers.
+        self.last_finish_reason = ""
+        self.last_reasoning_chars = 0
+        self.last_content_chars = 0
+        self.last_error_class = ""
         # Round 129: 连续 429 计数（配额耗尽判定；成功响应即清零）
         self._consecutive_429 = 0
         # 初始化该 api_base 的限流器
@@ -778,7 +841,9 @@ class OpenAICompatibleAdapter(LLMAdapter):
 
         def _log_usage(status: str, *, response=None, usage_payload=None,
                        output_text=None, http_status=None,
-                       request_started=None) -> None:
+                       request_started=None, finish_reason=None,
+                       reasoning_chars=None, content_chars=None,
+                       error_class="") -> None:
             nonlocal request_logged
             request_logged = True
             usage = usage_payload or {}
@@ -817,6 +882,10 @@ class OpenAICompatibleAdapter(LLMAdapter):
                     int((time.monotonic() - request_started) * 1000)
                     if request_started is not None else None
                 ),
+                finish_reason=finish_reason,
+                reasoning_chars=reasoning_chars,
+                content_chars=content_chars,
+                error_class=error_class,
                 prompt=prompt,
                 response=output_text,
                 effort=effort,
@@ -829,6 +898,9 @@ class OpenAICompatibleAdapter(LLMAdapter):
         for attempt in range(self.max_retries):
             response = None
             usage = {}
+            finish_reason = ""
+            reasoning = ""
+            content = ""
             request_started = time.monotonic()
             transport_attempt += 1
             request_logged = False
@@ -902,7 +974,9 @@ class OpenAICompatibleAdapter(LLMAdapter):
                 response.raise_for_status()
                 self._consecutive_429 = 0
                 resp_json = response.json()
-                message = resp_json["choices"][0]["message"]
+                choice = resp_json["choices"][0]
+                message = choice["message"]
+                finish_reason = str(choice.get("finish_reason") or "")
                 # Round 27: 解析真实 token usage（OpenAI 兼容 API 标准字段）
                 usage = resp_json.get("usage") or {}
                 if usage:
@@ -917,6 +991,11 @@ class OpenAICompatibleAdapter(LLMAdapter):
                 content = message.get("content") or ""
                 reasoning = (message.get("reasoning_content")
                              or message.get("reasoning") or "")
+                self.last_finish_reason = finish_reason
+                self.last_reasoning_chars = len(reasoning)
+                self.last_content_chars = len(content)
+                self.last_reasoning_only = False
+                self.last_error_class = ""
                 # Round 117b: 部分 provider（如 MiniMax adaptive thinking）把推理内联在
                 # content 里（"<think…</think>正文"）。若 reasoning_content 为空，
                 # 把闭合的 think 块抽出为审计轨迹，正文只保留 think 之后的内容。
@@ -930,8 +1009,19 @@ class OpenAICompatibleAdapter(LLMAdapter):
                         # 避免把半截推理当正文写入成品。
                         self.last_reasoning = content.strip()
                         self.last_reasoning_only = True
-                        raise RuntimeError(
-                            "模型输出为未闭合 think 块（疑推理截断），判定调用失败"
+                        self.last_reasoning_chars = len(self.last_reasoning)
+                        self.last_content_chars = len(content)
+                        self.last_error_class = ReasoningExhaustedError.error_class
+                        raise ReasoningExhaustedError(
+                            "模型输出为未闭合 think 块（疑推理截断），判定调用失败",
+                            model=payload.get("model") or model_name,
+                            effort=effort,
+                            max_tokens=max_tokens,
+                            input_tokens=usage.get("prompt_tokens"),
+                            output_tokens=usage.get("completion_tokens"),
+                            finish_reason=finish_reason,
+                            reasoning_chars=self.last_reasoning_chars,
+                            content_chars=self.last_content_chars,
                         )
                 self.last_reasoning = reasoning
                 if not content.strip() and reasoning:
@@ -939,23 +1029,52 @@ class OpenAICompatibleAdapter(LLMAdapter):
                     # 旧行为把推理当译文返回，会把思维链污染进成品；现判定调用失败，
                     # 触发上层重试/兜底，绝不让 CoT 混入译文。
                     self.last_reasoning_only = True
-                    raise RuntimeError(
+                    self.last_error_class = ReasoningExhaustedError.error_class
+                    raise ReasoningExhaustedError(
                         f"模型仅输出推理、无正文（reasoning={len(reasoning)} chars）——"
-                        f"疑似 thinking 耗尽 max_tokens，判定调用失败"
+                        f"疑似 thinking 耗尽 max_tokens，判定调用失败",
+                        model=payload.get("model") or model_name,
+                        effort=effort,
+                        max_tokens=max_tokens,
+                        input_tokens=usage.get("prompt_tokens"),
+                        output_tokens=usage.get("completion_tokens"),
+                        finish_reason=finish_reason,
+                        reasoning_chars=len(reasoning),
+                        content_chars=len(content),
+                    )
+                if finish_reason == "length":
+                    self.last_error_class = CompletionBudgetExhaustedError.error_class
+                    raise CompletionBudgetExhaustedError(
+                        "模型输出被 max_tokens 截断（finish_reason=length），判定调用失败",
+                        model=payload.get("model") or model_name,
+                        effort=effort,
+                        max_tokens=max_tokens,
+                        input_tokens=usage.get("prompt_tokens"),
+                        output_tokens=usage.get("completion_tokens"),
+                        finish_reason=finish_reason,
+                        reasoning_chars=len(reasoning),
+                        content_chars=len(content),
                     )
                 _log_usage(
                     "ok", response=response, usage_payload=usage,
                     output_text=content, http_status=200,
                     request_started=request_started,
+                    finish_reason=finish_reason,
+                    reasoning_chars=len(reasoning),
+                    content_chars=len(content),
                 )
                 return content
-            except RuntimeError:
+            except RuntimeError as exc:
                 if not request_logged:
                     _log_usage(
                         "invalid_response", response=response,
                         usage_payload=usage,
                         output_text=(response.text if response is not None else None),
                         request_started=request_started,
+                        finish_reason=finish_reason,
+                        reasoning_chars=len(reasoning) if reasoning else None,
+                        content_chars=len(content) if content else None,
+                        error_class=getattr(exc, "error_class", type(exc).__name__),
                     )
                 raise
             except Exception as e:
@@ -1030,6 +1149,10 @@ class FallbackRoleAdapter(LLMAdapter):
         self._role_label = f"quota-fallback({self._primary_model_name})"
         self.last_reasoning = ""
         self.last_reasoning_only = False
+        self.last_finish_reason = ""
+        self.last_reasoning_chars = 0
+        self.last_content_chars = 0
+        self.last_error_class = ""
 
     @property
     def degraded(self) -> bool:
@@ -1038,6 +1161,10 @@ class FallbackRoleAdapter(LLMAdapter):
     def _sync_audit(self, adapter: LLMAdapter) -> None:
         self.last_reasoning = getattr(adapter, "last_reasoning", "")
         self.last_reasoning_only = getattr(adapter, "last_reasoning_only", False)
+        self.last_finish_reason = getattr(adapter, "last_finish_reason", "")
+        self.last_reasoning_chars = getattr(adapter, "last_reasoning_chars", 0)
+        self.last_content_chars = getattr(adapter, "last_content_chars", 0)
+        self.last_error_class = getattr(adapter, "last_error_class", "")
 
     def generate(self, prompt: str, model_name: str, max_tokens: int = 2048,
                  temperature: float = 0.3, **kwargs) -> str:
@@ -1306,6 +1433,7 @@ class TaskScheduler:
                 chunk_id TEXT PRIMARY KEY,
                 chapter_id TEXT,
                 text_content TEXT,
+                source_sha256 TEXT,
                 state TEXT NOT NULL,
                 retries INTEGER DEFAULT 0,
                 quality_retries INTEGER DEFAULT 0,
@@ -1355,6 +1483,25 @@ class TaskScheduler:
             self.conn.commit()
         except sqlite3.OperationalError:
             pass
+
+        # Round 165: 章/块 ID 可复用，必须把任务绑定到它实际消费的源文字节。
+        # 旧库先补列，再用当前 text_content 回填；下次 init 遇到同 ID 但不同
+        # 源文时据此 fail-closed 重置，而不是把旧书 COMPLETED 当成新书已完成。
+        cols = {row[1] for row in cursor.execute('PRAGMA table_info(chunk_tasks)')}
+        if 'source_sha256' not in cols:
+            cursor.execute('ALTER TABLE chunk_tasks ADD COLUMN source_sha256 TEXT')
+            self.conn.commit()
+        cursor.execute(
+            'SELECT chunk_id, text_content FROM chunk_tasks '
+            'WHERE source_sha256 IS NULL OR source_sha256 = ""'
+        )
+        for chunk_id, text_content in cursor.fetchall():
+            digest = hashlib.sha256(str(text_content or '').encode('utf-8')).hexdigest()
+            cursor.execute(
+                'UPDATE chunk_tasks SET source_sha256 = ? WHERE chunk_id = ?',
+                (digest, chunk_id),
+            )
+        self.conn.commit()
         
         # 批处理支持索引
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_state ON chunk_tasks(state)')
@@ -1362,82 +1509,130 @@ class TaskScheduler:
         self.conn.commit()
 
     def init_chapter_tasks(self, chapter_id: str, chunks: list[str], force: bool = False):
-        """批量注入章节任务
+        """批量注入章节任务，并把任务绑定到当前 chunk 源文字节。
 
-        Args:
-            chapter_id: 章节 ID
-            chunks: 切分后的文本块列表
-            force: 是否覆盖已存在的 chunk（同时重置 text_content 和 retries）
+        ``chNN_chunkNNN`` is a reusable slot, not proof that an old COMPLETED
+        row belongs to the book currently under ``input/``.  A source-text
+        mismatch therefore always resets the row, even without ``--force``.
+        ``--force`` keeps its Round 11 meaning only for unchanged COMPLETED
+        chunks (smart-force); it does not bless changed source bytes.
+
+        Returns a deterministic summary used by init/repair callers.  Existing
+        callers that ignore the return value keep their old behaviour.
         """
         cursor = self.conn.cursor()
-        # 记录执行前的行数，用于准确统计 overwritten（SQLite ON CONFLICT DO UPDATE 的 rowcount 总是 1）
-        if force:
-            cursor.execute('SELECT COUNT(*) FROM chunk_tasks WHERE chapter_id = ?', (chapter_id,))
-            count_before = cursor.fetchone()[0]
-            # Round 11: smart-force 模式——保留已 COMPLETED 的 chunk，避免重译浪费 LLM 调用
-            cursor.execute(
-                'SELECT chunk_id, state FROM chunk_tasks WHERE chapter_id = ?',
-                (chapter_id,)
-            )
-            existing_states = {row[0]: row[1] for row in cursor.fetchall()}
+        cursor.execute(
+            "SELECT chunk_id, state, text_content, source_sha256 "
+            "FROM chunk_tasks WHERE chapter_id = ?",
+            (chapter_id,),
+        )
+        existing = {row[0]: {
+            "state": row[1],
+            "text_content": row[2] or "",
+            "source_sha256": row[3] or "",
+        } for row in cursor.fetchall()}
+
+        incoming = {
+            f"{chapter_id}_chunk{i:03d}": text
+            for i, text in enumerate(chunks)
+        }
+        source_changed: List[str] = []
+        for chunk_id, text in incoming.items():
+            row = existing.get(chunk_id)
+            if not row:
+                continue
+            old_hash = row.get("source_sha256") or hashlib.sha256(
+                str(row.get("text_content") or "").encode("utf-8")
+            ).hexdigest()
+            if old_hash != hashlib.sha256(text.encode("utf-8")).hexdigest():
+                source_changed.append(chunk_id)
+        source_changed_set = set(source_changed)
+
         skipped = 0
         preserved_completed = 0
-        for i, text in enumerate(chunks):
-            chunk_id = f"{chapter_id}_chunk{i:03d}"
-            try:
-                if force:
-                    # Round 11: smart-force——若 chunk 已是 COMPLETED 状态，跳过重置（保留 final.json）
-                    if existing_states.get(chunk_id) == TaskState.COMPLETED.value:
-                        preserved_completed += 1
-                        continue
-                    # force 模式（但仅对非 COMPLETED）：覆盖 text_content 并完全重置
-                    # 让 PERMANENTLY_FAILED/FAILED/PENDING 任务可重新执行
-                    cursor.execute('''
-                        INSERT INTO chunk_tasks (chunk_id, chapter_id, text_content, state)
-                        VALUES (?, ?, ?, ?)
-                        ON CONFLICT(chunk_id) DO UPDATE SET
-                            text_content = excluded.text_content,
-                            state = ?,
-                            last_error = NULL,
-                            retries = 0,
-                            quality_retries = 0,
-                            retry_effort_overrides = NULL
-                    ''', (chunk_id, chapter_id, text, TaskState.PENDING.value, TaskState.PENDING.value))
-                else:
-                    cursor.execute('''
-                        INSERT INTO chunk_tasks (chunk_id, chapter_id, text_content, state)
-                        VALUES (?, ?, ?, ?)
-                    ''', (chunk_id, chapter_id, text, TaskState.PENDING.value))
-            except sqlite3.IntegrityError:
+        inserted = 0
+        reset = 0
+        for chunk_id, text in incoming.items():
+            digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            row = existing.get(chunk_id)
+            if row is None:
+                cursor.execute('''
+                    INSERT INTO chunk_tasks
+                        (chunk_id, chapter_id, text_content, source_sha256, state)
+                    VALUES (?, ?, ?, ?, ?)
+                ''', (chunk_id, chapter_id, text, digest, TaskState.PENDING.value))
+                inserted += 1
+                continue
+
+            changed = chunk_id in source_changed_set
+            if force and not changed and row.get("state") == TaskState.COMPLETED.value:
+                preserved_completed += 1
+                if not row.get("source_sha256"):
+                    cursor.execute(
+                        "UPDATE chunk_tasks SET source_sha256 = ? WHERE chunk_id = ?",
+                        (digest, chunk_id),
+                    )
+                continue
+            if not force and not changed:
                 skipped += 1
-        # --force 时删除不在新 chunk 列表中的旧 DB 行（避免 stale 行骗过产出校验）
-        if force:
-            new_ids = {f"{chapter_id}_chunk{i:03d}" for i in range(len(chunks))}
+                continue
+
+            cursor.execute('''
+                UPDATE chunk_tasks SET
+                    chapter_id = ?,
+                    text_content = ?,
+                    source_sha256 = ?,
+                    state = ?,
+                    last_error = NULL,
+                    retries = 0,
+                    quality_retries = 0,
+                    retry_effort_overrides = NULL,
+                    backtrack_rounds = 0,
+                    pf_requeues = 0,
+                    rescue_attempts = 0,
+                    rescue_stage = NULL,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE chunk_id = ?
+            ''', (chapter_id, text, digest, TaskState.PENDING.value, chunk_id))
+            reset += 1
+
+        # A changed source contract also invalidates rows beyond the new chunk
+        # count.  On an ordinary unchanged init, leave them for the gate to
+        # expose rather than mutating a possibly partial explicit chapter task.
+        orphan_ids: List[str] = []
+        if force or source_changed or len(existing) != len(incoming):
             cursor.execute('SELECT chunk_id FROM chunk_tasks WHERE chapter_id = ?', (chapter_id,))
-            old_ids = {row[0] for row in cursor.fetchall()}
-            orphan_ids = old_ids - new_ids
+            orphan_ids = sorted(set(row[0] for row in cursor.fetchall()) - set(incoming))
             if orphan_ids:
                 placeholders = ','.join(['?'] * len(orphan_ids))
-                cursor.execute(f'DELETE FROM chunk_tasks WHERE chunk_id IN ({placeholders})', tuple(orphan_ids))
-                print(f"  🧹 清理 {len(orphan_ids)} 个旧 chunk DB 行: {orphan_ids}")
+                cursor.execute(
+                    f'DELETE FROM chunk_tasks WHERE chunk_id IN ({placeholders})',
+                    tuple(orphan_ids),
+                )
         self.conn.commit()
-        # Round 11: smart-force 报告保留的 COMPLETED chunk 数
-        if force and preserved_completed:
-            print(f"  🔒 smart-force：保留 {preserved_completed} 个 COMPLETED chunk（不重译）")
 
-        # 用前后 COUNT 差值计算真正被覆盖的 chunk 数
-        # Round 11: 减去 preserved_completed（那些没动 DB 的），否则会显示"覆盖更新"全部 chunk
-        overwritten = 0
-        if force:
-            cursor.execute('SELECT COUNT(*) FROM chunk_tasks WHERE chapter_id = ?', (chapter_id,))
-            count_after = cursor.fetchone()[0]
-            inserted = max(count_after - count_before, 0)
-            overwritten = len(chunks) - inserted - preserved_completed
+        if source_changed:
+            print(f"  ♻️ 源文契约变化：重置 {len(source_changed)} 个同 ID 旧任务"
+                  f"（{source_changed[:5]}…）")
+        if force and preserved_completed:
+            print(f"  🔒 smart-force：保留 {preserved_completed} 个源文未变的 COMPLETED chunk（不重译）")
+        if orphan_ids:
+            print(f"  🧹 清理 {len(orphan_ids)} 个旧 chunk DB 行: {orphan_ids[:8]}")
+        if reset and force:
+            print(f"🔄 --force 模式：重置 {reset} 个非 COMPLETED/源文变化 chunk")
         if skipped > 0:
-            print(f"⚠️ 跳过 {skipped} 个已存在的 chunk（若原文已变更请使用 --force 重新初始化）")
-        if force and overwritten > 0:
-            print(f"🔄 --force 模式：覆盖更新 {overwritten} 个已有 chunk")
+            print(f"⚠️ 跳过 {skipped} 个已存在且源文一致的 chunk")
         print(f"✅ 章节 {chapter_id} 初始化完成，共 {len(chunks)} 个执行块。")
+        return {
+            "chapter_id": chapter_id,
+            "expected": len(incoming),
+            "inserted": inserted,
+            "reset": reset,
+            "skipped": skipped,
+            "preserved_completed": preserved_completed,
+            "source_changed": source_changed,
+            "orphans_removed": orphan_ids,
+        }
 
     def get_tasks_by_state(self, state: TaskState, batch_size: int = 10, chapter_id: str | None = None) -> List[Dict]:
         cursor = self.conn.cursor()
@@ -2123,6 +2318,8 @@ class DecisionEngine:
         """
         if not source or not text:
             return False
+        source = strip_dehyphen_marks(source)
+        text = strip_dehyphen_marks(text)
         raw_tokens = cls._EN_SOURCE_TOKEN_RE.findall(source)
         if cls._decision_source_case_sensitive(source):
             # The article itself is normally lower-case in the stored key
@@ -2946,7 +3143,8 @@ QUOTE_CHARS_OPEN = "\u201c\u2018\u300c\u300e"
 QUOTE_CHARS_CLOSE = "\u201d\u2019\u300d\u300f"
 
 class SmartChunker:
-    def __init__(self, soft_limit: int = None, hard_limit: int = None):
+    def __init__(self, soft_limit: int = None, hard_limit: int = None,
+                 verbose: bool = True):
         """
         :param soft_limit: 软切分阈值（字符数）。达到此值且对话闭合时切分。
         :param hard_limit: 强制切分阈值。极端防错机制，超过此值即使对话未闭合也强制切分。
@@ -2954,6 +3152,7 @@ class SmartChunker:
         chunker_cfg = _config.chunker
         self.soft_limit = soft_limit if soft_limit is not None else chunker_cfg.get("soft_limit", 1000)
         self.hard_limit = hard_limit if hard_limit is not None else chunker_cfg.get("hard_limit", 2500)
+        self.verbose = bool(verbose)
 
         # 匹配 Markdown 一级边界：标题 (#) 或场景转场 (***, ---)
         self.scene_break_pattern = re.compile(r'^(#+|\*\*\*|---)\s*')
@@ -3023,7 +3222,8 @@ class SmartChunker:
                     _reset_quote_state()
                 # 硬边界：字数超限
                 elif current_len >= self.hard_limit:
-                    print(f"⚠️ 触发硬切分保护 (长度: {current_len})，可能存在未闭合引号。")
+                    if self.verbose:
+                        print(f"⚠️ 触发硬切分保护 (长度: {current_len})，可能存在未闭合引号。")
                     chunks.append("\n\n".join(current_chunk))
                     current_chunk = []
                     current_len = 0
@@ -3099,6 +3299,16 @@ def case_insensitive_find(name: str, haystack: Optional[str]) -> Optional[str]:
     return m.group(0) if m else (name if name in haystack else None)
 
 
+_DEHYPHEN_MARK_RE = re.compile(r"(?<=-)\?|\?(?=-)")
+
+
+def strip_dehyphen_marks(text: str) -> str:
+    """Drop EPUB soft-hyphen placeholders while preserving real question marks."""
+    if not text or "?" not in text:
+        return text
+    return _DEHYPHEN_MARK_RE.sub("", text)
+
+
 # Round 71: alias 与 pipeline.py:30 import 保持一致
 
 
@@ -3112,11 +3322,21 @@ _text_match_case_insensitive_find = case_insensitive_find
 # ────────────────────────────────────────────────────────────────────
 
 class ReferenceAgent:
-    def __init__(self, decision_engine: DecisionEngine, chapter_id: str = None):
+    ARTIFACT_SCHEMA_VERSION = 1
+    CONFIRM_SUMMARY_NAME = "reference_confirmation_status.json"
+
+    def __init__(self, decision_engine: DecisionEngine, chapter_id: str = None,
+                 artifact_root: Optional[Path] = None):
         self.llm = get_llm_client_for_task("reference_extraction")
         self.role = _config.get_task_role("reference_extraction")
         self.db = decision_engine
         self.chapter_id = chapter_id
+        self.artifact_root = Path(artifact_root) if artifact_root else None
+        # Per-process circuit breaker: sparse one-off reasoning overruns should
+        # only pay the downgrade tax once; a systemic provider phase must not
+        # burn 30k tokens on every chunk before falling back to no-thinking.
+        self._confirm_reasoning_failures = 0
+        self._confirm_force_no_thinking = False
         # 获取 scheduler 用于全库扫描
         self._scheduler = decision_engine._scheduler_factory() if decision_engine._scheduler_factory else None
 
@@ -3162,6 +3382,201 @@ class ReferenceAgent:
         except Exception as e:
             print(f"⚠️ [ReferenceAgent] 扫描受影响 chunk 失败: {e}")
             return []
+
+    # ── Reference artifacts / bounded confirmation recovery ─────────────
+
+    @staticmethod
+    def _now_iso() -> str:
+        return datetime.now().isoformat(timespec="seconds")
+
+    @staticmethod
+    def _sha256_text(text: str) -> str:
+        return hashlib.sha256(str(text or "").encode("utf-8")).hexdigest()
+
+    def _project_root(self) -> Path:
+        artifact_root = getattr(self, "artifact_root", None)
+        if artifact_root is not None:
+            return Path(artifact_root).resolve().parent
+        here = Path(__file__).resolve()
+        for parent in here.parents:
+            if (parent / "config.yaml").exists():
+                return parent
+        # src/agents/reference_agent.py -> project root; src/translator_agent.py
+        # -> project root.  The fallback is only for unusual embedded layouts.
+        return here.parent.parent.parent if here.parent.name == "agents" else here.parent.parent
+
+    def _artifact_output_root(self) -> Path:
+        artifact_root = getattr(self, "artifact_root", None)
+        if artifact_root is not None:
+            return Path(artifact_root)
+        return self._project_root() / "output"
+
+    def _artifact_enabled(self) -> bool:
+        # Tests must opt in with an explicit artifact_root; production and the
+        # real pipeline always write the audit trail.
+        if getattr(self, "artifact_root", None) is not None:
+            return True
+        return not bool(os.environ.get("PYTEST_CURRENT_TEST"))
+
+    def _artifact_paths(self, chunk_id: str) -> Tuple[Path, Path, Path]:
+        chapter = str(self.chapter_id or chunk_id.split("_chunk", 1)[0])
+        out_dir = self._artifact_output_root() / chapter
+        recall = out_dir / f"{chunk_id}_reference_recall.json"
+        confirm = out_dir / f"{chunk_id}_reference_confirm.json"
+        return out_dir, recall, confirm
+
+    def _atomic_json(self, path: Path, payload: Any) -> bool:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(path.suffix + ".tmp")
+            text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+            with open(tmp, "w", encoding="utf-8") as handle:
+                handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, path)
+            return True
+        except Exception as exc:
+            print(f"⚠️ [Reference Agent] 制品写入失败 {path}: {exc}", file=sys.stderr)
+            return False
+
+    @staticmethod
+    def _read_json(path: Path) -> Dict[str, Any]:
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _persist_recall_artifact(
+        self,
+        chunk_id: str,
+        source_text: str,
+        data: Dict[str, Any],
+        *,
+        model_name: str,
+        params: Dict[str, Any],
+    ) -> Optional[Path]:
+        if not self._artifact_enabled():
+            return None
+        _out_dir, recall_path, _confirm_path = self._artifact_paths(chunk_id)
+        payload = {
+            "schema_version": self.ARTIFACT_SCHEMA_VERSION,
+            "chunk_id": chunk_id,
+            "chapter_id": str(self.chapter_id or chunk_id.split("_chunk", 1)[0]),
+            "status": "recall_ready",
+            "created_at": self._now_iso(),
+            "source_sha256": self._sha256_text(source_text),
+            "source_chars": len(source_text or ""),
+            "source_text": source_text,
+            "generation": {
+                "model": model_name,
+                "effort": params.get("effort"),
+                "max_tokens": params.get("max_tokens"),
+                "temperature": params.get("temperature"),
+                "finish_reason": getattr(self.llm, "last_finish_reason", ""),
+                "reasoning_chars": getattr(self.llm, "last_reasoning_chars", 0),
+                "content_chars": getattr(self.llm, "last_content_chars", 0),
+            },
+            "data": data,
+        }
+        return recall_path if self._atomic_json(recall_path, payload) else None
+
+    def _update_confirm_summary(self, chunk_id: str, status: str,
+                                attempts: List[Dict[str, Any]],
+                                model_name: str,
+                                recall_path: Optional[Path],
+                                confirm_path: Optional[Path]) -> None:
+        summary_path = self._artifact_output_root() / self.CONFIRM_SUMMARY_NAME
+        summary = self._read_json(summary_path)
+        if summary.get("schema_version") != self.ARTIFACT_SCHEMA_VERSION:
+            summary = {
+                "schema_version": self.ARTIFACT_SCHEMA_VERSION,
+                "generated_at": self._now_iso(),
+                "chunks": {},
+            }
+        chunks = summary.setdefault("chunks", {})
+        chunks[str(chunk_id)] = {
+            "chapter_id": str(self.chapter_id or chunk_id.split("_chunk", 1)[0]),
+            "status": status,
+            "model": model_name,
+            "attempts": attempts,
+            "updated_at": self._now_iso(),
+            "recall_path": str(recall_path) if recall_path else "",
+            "confirm_path": str(confirm_path) if confirm_path else "",
+        }
+        summary["generated_at"] = self._now_iso()
+        self._atomic_json(summary_path, summary)
+
+    def _persist_confirm_artifact(
+        self,
+        chunk_id: str,
+        source_text: str,
+        recall_data: Dict[str, Any],
+        *,
+        status: str,
+        attempts: List[Dict[str, Any]],
+        data: Optional[Dict[str, Any]],
+        model_name: str,
+    ) -> None:
+        if not self._artifact_enabled():
+            return
+        _out_dir, recall_path, confirm_path = self._artifact_paths(chunk_id)
+        payload = {
+            "schema_version": self.ARTIFACT_SCHEMA_VERSION,
+            "chunk_id": chunk_id,
+            "chapter_id": str(self.chapter_id or chunk_id.split("_chunk", 1)[0]),
+            "status": status,
+            "created_at": self._now_iso(),
+            "source_sha256": self._sha256_text(source_text),
+            "source_chars": len(source_text or ""),
+            "model": model_name,
+            "attempts": attempts,
+            "recall_sha256": self._sha256_text(
+                json.dumps(recall_data, ensure_ascii=False, sort_keys=True)
+            ),
+            "data": data if data is not None else recall_data,
+        }
+        self._atomic_json(confirm_path, payload)
+        self._update_confirm_summary(chunk_id, status, attempts, model_name,
+                                     recall_path, confirm_path)
+
+    @staticmethod
+    def _exception_attempt(exc: BaseException, *, model_name: str,
+                           effort: Optional[str], max_tokens: Any) -> Dict[str, Any]:
+        if isinstance(exc, CompletionBudgetExhaustedError):
+            row = exc.diagnostics()
+        else:
+            row = {
+                "error_class": type(exc).__name__,
+                "message": str(exc)[:500],
+            }
+        row.update({"model": model_name, "effort": effort,
+                    "max_tokens": max_tokens, "status": "failed"})
+        return row
+
+    @staticmethod
+    def _provider_effort_levels(model_name: str, api_base: str = "") -> Tuple[str, ...]:
+        """Return legal effort levels without importing config internals.
+
+        Kept in the class (rather than a module-level helper) so the generated
+        monolith gets the same behaviour from the ReferenceAgent extraction.
+        """
+        try:
+            from src.config import EFFORT_LEVELS_BY_PROVIDER, effort_provider_of
+            provider = effort_provider_of(model_name, api_base)
+            return tuple(EFFORT_LEVELS_BY_PROVIDER.get(provider, ()) or ())
+        except Exception:
+            target = f"{model_name or ''} {api_base or ''}".lower()
+            table = {
+                "minimax": ("low", "medium", "high", "xhigh", "max"),
+                "deepseek": ("none", "low", "high", "xhigh", "max"),
+                "qwen": ("none", "low", "medium", "xhigh"),
+            }
+            for provider, levels in table.items():
+                if provider in target:
+                    return tuple(levels)
+            return ()
 
     def _build_prompt(self, text_chunk: str) -> str:
         genre = (_config.style_guide or {}).get("genre") or "文学小说"
@@ -3253,7 +3668,8 @@ Schema 如下：
         return result if result else {"references": []}
 
     def _run_confirm_stage(
-        self, chunk_id: str, text_chunk: str, recall_data: Dict[str, Any]
+        self, chunk_id: str, text_chunk: str, recall_data: Dict[str, Any],
+        *, persist: bool = True,
     ) -> Optional[Dict[str, Any]]:
         """Round 118 P1-3: 第二阶段确认（MiniMax 复核 DeepSeek 高召回初筛）.
 
@@ -3263,20 +3679,45 @@ Schema 如下：
             统一实体 canonical/策略，输出定稿 JSON。
 
         任何失败（配置缺失/网络/JSON 损坏）都返回 None，调用方回退召回结果，
-        绝不因确认阶段把已有召回丢掉。
+        绝不因确认阶段把已有召回丢掉。失败不再静默：状态与每次 attempt 的
+        finish_reason / reasoning 长度写入 confirm 制品，供 reference-repair
+        只补确认、不重跑高召回。
+
+        Round 165: reasoning 耗尽完成预算时，同模型、同 prompt、同 max_tokens
+        定向降一档 effort（默认 none）重试一次。不改 max_tokens：该字段包含
+        reasoning + 正文，盲目放大只会把 300s 网关超时风险一起放大。
         """
         cfg = _config.pipeline.get("reference_two_stage", {}) or {}
         if not cfg.get("enabled", True):
+            if persist:
+                self._persist_confirm_artifact(
+                    chunk_id, text_chunk, recall_data,
+                    status="disabled_fallback_recall", attempts=[],
+                    data=recall_data, model_name="disabled",
+                )
             return None
         try:
             role = _config.get_task_role("reference_confirmation")
             confirm_llm = get_llm_client_for_task("reference_confirmation")
             model_key, params = _config.resolve_task_model("reference_confirmation")
         except Exception as e:
+            attempts = [self._exception_attempt(
+                e, model_name="", effort=None, max_tokens=None)]
+            if persist:
+                self._persist_confirm_artifact(
+                    chunk_id, text_chunk, recall_data,
+                    status="failed_fallback_recall", attempts=attempts,
+                    data=recall_data, model_name="",
+                )
             print(f"⚠️ [Reference Agent] 两阶段确认不可用（保留召回结果）: {e}", file=sys.stderr)
             return None
-        model_name = get_role_model_name(role) or model_key
-        max_chars = int(cfg.get("max_recall_chars", 12000))
+        role_cfg = _config.get_role_config(role) or {}
+        model_name = (get_role_model_name(role) or role_cfg.get("model_name")
+                      or model_key)
+        try:
+            max_chars = int(cfg.get("max_recall_chars", 12000))
+        except (TypeError, ValueError):
+            max_chars = 12000
         recall_json = json.dumps(recall_data, ensure_ascii=False, indent=2)[:max_chars]
         prompt = f"""你是资深文学考据复核员（第二意见）。另一位考据员已对片段做「高召回」初筛，你的任务是复核并定稿。
 
@@ -3297,34 +3738,557 @@ Schema 如下：
 【输出格式】
 输出与初筛完全相同的纯 JSON（references / entities 两个数组），不要输出 JSON 以外的任何字符。
 """
+        max_tokens = params.get("max_tokens")
+        initial_effort = params.get("effort")
+        recovery_cfg = cfg.get("reasoning_recovery", {}) or {}
+        downgrade_effort = str(recovery_cfg.get("downgrade_effort", "none") or "").strip().lower()
+        levels = self._provider_effort_levels(
+            str(role_cfg.get("model_name") or model_name),
+            str(role_cfg.get("api_base") or ""),
+        )
+        can_downgrade = bool(
+            recovery_cfg.get("enabled", True)
+            and downgrade_effort
+            and downgrade_effort != initial_effort
+            and levels
+            and downgrade_effort in levels
+        )
         try:
-            raw = confirm_llm.generate(
-                prompt=prompt,
-                model_name=model_name,
-                **params,
+            breaker_threshold = max(1, int(recovery_cfg.get("circuit_breaker_failures", 2)))
+        except (TypeError, ValueError):
+            breaker_threshold = 2
+        force_no_thinking = bool(
+            can_downgrade and getattr(self, "_confirm_force_no_thinking", False)
+        )
+        if force_no_thinking:
+            attempts_spec: List[Tuple[Optional[str], str]] = [
+                (downgrade_effort, "circuit_breaker")]
+        else:
+            attempts_spec = [(initial_effort, "initial")]
+            if can_downgrade:
+                attempts_spec.append((downgrade_effort, "effort_downgrade"))
+
+        attempts: List[Dict[str, Any]] = []
+        last_exc: Optional[BaseException] = None
+        for index, (attempt_effort, reason) in enumerate(attempts_spec):
+            call_params = dict(params)
+            if attempt_effort is None:
+                call_params.pop("effort", None)
+            else:
+                call_params["effort"] = attempt_effort
+            try:
+                with usage_scope(
+                    chapter_id=str(getattr(self, "chapter_id", None)
+                                   or chunk_id.split("_chunk", 1)[0]),
+                    chunk_id=chunk_id,
+                    stage="REFERENCE_CONFIRMATION",
+                    task_type="reference_confirmation",
+                    role=role,
+                ):
+                    raw = confirm_llm.generate(
+                        prompt=prompt,
+                        model_name=model_name,
+                        **call_params,
+                    )
+                data = robust_json_loads(raw)
+                if not isinstance(data, dict) or not data:
+                    raise ValueError("confirm JSON invalid/empty")
+                if "references" not in data and "entities" not in data:
+                    raise ValueError("confirm JSON missing references/entities")
+                refs = data.get("references")
+                ents = data.get("entities")
+                normalized = {
+                    "references": refs if isinstance(refs, list) else [],
+                    "entities": ents if isinstance(ents, list) else [],
+                }
+                attempts.append({
+                    "attempt": index + 1,
+                    "reason": reason,
+                    "status": "ok",
+                    "model": model_name,
+                    "effort": attempt_effort,
+                    "max_tokens": max_tokens,
+                    "finish_reason": getattr(confirm_llm, "last_finish_reason", ""),
+                    "reasoning_chars": getattr(confirm_llm, "last_reasoning_chars", 0),
+                    "content_chars": getattr(confirm_llm, "last_content_chars", 0),
+                })
+                if attempt_effort == initial_effort and not force_no_thinking:
+                    self._confirm_reasoning_failures = 0
+                status = ("confirmed_no_thinking"
+                          if index > 0 or force_no_thinking else "confirmed")
+                result = dict(normalized)
+                result.update({
+                    "status": status,
+                    "attempts": attempts,
+                    "model": model_name,
+                    "effort": attempt_effort,
+                })
+                if persist:
+                    self._persist_confirm_artifact(
+                        chunk_id, text_chunk, recall_data,
+                        status=status, attempts=attempts, data=normalized,
+                        model_name=model_name,
+                    )
+                if index > 0:
+                    print(
+                        f"🛬 [Reference Agent] {chunk_id} 确认阶段推理耗尽 → "
+                        f"effort={initial_effort or 'default'} → {attempt_effort}，已成功",
+                        file=sys.stderr,
+                    )
+                return result
+            except CompletionBudgetExhaustedError as exc:
+                last_exc = exc
+                self._confirm_reasoning_failures = int(
+                    getattr(self, "_confirm_reasoning_failures", 0) or 0) + 1
+                if (can_downgrade
+                        and self._confirm_reasoning_failures >= breaker_threshold
+                        and not getattr(self, "_confirm_force_no_thinking", False)):
+                    self._confirm_force_no_thinking = True
+                    print(
+                        f"⚡ [Reference Agent] 确认阶段连续 {self._confirm_reasoning_failures} 次"
+                        f"推理耗尽 → 本进程后续直接使用 effort={downgrade_effort}",
+                        file=sys.stderr,
+                    )
+                attempts.append(self._exception_attempt(
+                    exc, model_name=model_name, effort=attempt_effort,
+                    max_tokens=max_tokens,
+                ))
+                if index == 0 and can_downgrade:
+                    print(
+                        f"🛬 [Reference Agent] {chunk_id} 确认阶段推理耗尽 "
+                        f"(reasoning={exc.reasoning_chars} chars, finish={exc.finish_reason or '?'}) "
+                        f"→ 同模型低档重试 effort={downgrade_effort}",
+                        file=sys.stderr,
+                    )
+                    continue
+                break
+            except Exception as exc:
+                last_exc = exc
+                attempts.append(self._exception_attempt(
+                    exc, model_name=model_name, effort=attempt_effort,
+                    max_tokens=max_tokens,
+                ))
+                break
+
+        if persist:
+            self._persist_confirm_artifact(
+                chunk_id, text_chunk, recall_data,
+                status="failed_fallback_recall", attempts=attempts,
+                data=recall_data, model_name=model_name,
             )
-        except Exception as e:
+        if last_exc is not None:
             print(
                 f"⚠️ [Reference Agent] 两阶段确认调用失败（保留召回结果）: "
-                f"{type(e).__name__}: {e}",
+                f"{type(last_exc).__name__}: {last_exc}",
                 file=sys.stderr,
             )
-            return None
-        data = robust_json_loads(raw)
-        # robust_json_loads 对垃圾输入可能返回 {}；确认结果必须至少含
-        # references/entities 之一，否则视为解析失败回退召回。
-        if not isinstance(data, dict) or not data:
-            print("⚠️ [Reference Agent] 两阶段确认 JSON 解析失败（保留召回结果）", file=sys.stderr)
-            return None
-        if "references" not in data and "entities" not in data:
-            print("⚠️ [Reference Agent] 两阶段确认 JSON 解析失败（保留召回结果）", file=sys.stderr)
-            return None
-        refs = data.get("references")
-        ents = data.get("entities")
+        return None
+
+    def _decision_translation(self, source: str) -> Tuple[Optional[str], bool]:
+        try:
+            row = self.db.conn.execute(
+                "SELECT translation, COALESCE(locked, 0) FROM decision_db "
+                "WHERE source_key = ?",
+                (str(source),),
+            ).fetchone()
+        except Exception:
+            return None, False
+        if not row:
+            return None, False
+        return str(row[0] or ""), bool(int(row[1] or 0))
+
+    def _apply_reference_entries(
+        self,
+        chunk_id: str,
+        text_chunk: str,
+        references: List[Dict[str, Any]],
+        entities: List[Dict[str, Any]],
+        affected_chunks: Optional[List[str]] = None,
+        *,
+        allow_revision: bool = False,
+        include_current: bool = False,
+    ) -> Dict[str, Any]:
+        """Apply already-validated reference data to Decision DB + registry.
+
+        Normal extraction keeps Round 158's conservative rule: a chunk-local
+        proposal cannot silently rewrite an established authority.  The
+        explicit ``reference-repair`` command sets ``allow_revision=True`` and
+        records the affected chunks; it is still subject to Decision locks.
+        """
+        changed_sources: List[str] = []
+        locked_sources: List[str] = []
+        dropped_sources: List[str] = []
+        for ref in references or []:
+            if not isinstance(ref, dict):
+                continue
+            source = ref.get("source_text")
+            translation = ref.get("translated_term")
+            strategy = ref.get("strategy")
+            if not source or not translation:
+                continue
+            source_s = str(source)
+            translation_s = str(translation)
+            if not alias_attested_in_text(source_s, text_chunk):
+                dropped_sources.append(source_s)
+                print(
+                    f"  ℹ️ [Reference Agent] 丢弃无原文出处的考据: "
+                    f"{source_s[:80]}",
+                    file=sys.stderr,
+                )
+                continue
+            old_translation, _locked = self._decision_translation(source_s)
+            all_affected = self._find_chunks_containing(source_s)
+            if affected_chunks:
+                all_affected = list(set(all_affected) | set(affected_chunks))
+            if include_current:
+                all_affected.append(chunk_id)
+            else:
+                # Current chunk is still in EXTRACTING_TERMS and will consume
+                # this Decision later in the same run; never queue it here.
+                all_affected = [cid for cid in all_affected
+                                if str(cid) != str(chunk_id)]
+            all_affected = list(dict.fromkeys(str(cid) for cid in all_affected if cid))
+            reason = (
+                f"【来源】{ref.get('allusion_target')} | 【策略】{strategy} | "
+                f"【依据】{ref.get('reason')}"
+            )
+            accepted = self.db.add_decision(
+                level=self._reference_decision_level(ref),
+                source=source_s,
+                translation=translation_s,
+                reason=reason,
+                affected_chunks=all_affected,
+                allow_revision=allow_revision,
+            )
+            if old_translation is not None and old_translation != translation_s:
+                if accepted:
+                    changed_sources.append(source_s)
+                else:
+                    locked_sources.append(source_s)
+            elif old_translation is None and accepted:
+                changed_sources.append(source_s)
+        if entities:
+            self._register_entities(chunk_id, entities, text_chunk)
         return {
-            "references": refs if isinstance(refs, list) else [],
-            "entities": ents if isinstance(ents, list) else [],
+            "changed_sources": changed_sources,
+            "locked_sources": locked_sources,
+            "dropped_sources": dropped_sources,
         }
+
+    def _entity_source_map(self) -> Dict[str, List[str]]:
+        try:
+            rows = self.db.conn.execute(
+                "SELECT canonical_name, source_names FROM entity_registry"
+            ).fetchall()
+        except Exception:
+            return {}
+        out: Dict[str, List[str]] = {}
+        for canonical, raw in rows:
+            try:
+                names = json.loads(raw or "[]")
+            except Exception:
+                names = []
+            out[str(canonical)] = [str(x) for x in names if isinstance(x, str)]
+        return out
+
+    def _preview_reference_changes(
+        self, text_chunk: str, references: List[Dict[str, Any]],
+    ) -> Tuple[List[Dict[str, Any]], List[str]]:
+        changes: List[Dict[str, Any]] = []
+        dropped: List[str] = []
+        for ref in references or []:
+            if not isinstance(ref, dict):
+                continue
+            source = str(ref.get("source_text") or "")
+            translation = str(ref.get("translated_term") or "")
+            if not source or not translation:
+                continue
+            if not alias_attested_in_text(source, text_chunk):
+                dropped.append(source)
+                continue
+            old, locked = self._decision_translation(source)
+            if old != translation:
+                changes.append({
+                    "source": source,
+                    "old": old,
+                    "new": translation,
+                    "locked": locked,
+                })
+        return changes, dropped
+
+    @staticmethod
+    def _entity_change_sources(entities: List[Dict[str, Any]],
+                               before: Dict[str, List[str]]) -> List[str]:
+        changed: List[str] = []
+        for entity in entities or []:
+            if not isinstance(entity, dict):
+                continue
+            canonical = str(entity.get("canonical_name") or "").strip()
+            names = entity.get("source_names") or []
+            if isinstance(names, str):
+                names = [names]
+            if not canonical or not names:
+                continue
+            current = set(before.get(canonical) or [])
+            if canonical not in before or any(str(name) not in current for name in names):
+                changed.extend(str(name) for name in names if name)
+        return list(dict.fromkeys(changed))
+
+    @classmethod
+    def run_repair(
+        cls,
+        *,
+        root: Optional[Path] = None,
+        chapter_id: Optional[str] = None,
+        chunks: Any = None,
+        apply: bool = False,
+        force: bool = False,
+    ) -> Dict[str, Any]:
+        """Re-run only the confirmation stage from persisted high-recall data.
+
+        Default is a read-only preview (still calls the confirmation model).
+        ``apply=True`` writes Decision DB / entity registry and converts only
+        chunks affected by real changes to DIRTY.  It never re-runs extraction.
+        """
+        project_root = Path(root) if root else None
+        if project_root is None:
+            here = Path(__file__).resolve()
+            for parent in here.parents:
+                if (parent / "config.yaml").exists():
+                    project_root = parent
+                    break
+            if project_root is None:
+                project_root = here.parent.parent
+        output_root = project_root / "output"
+        report: Dict[str, Any] = {
+            "schema_version": cls.ARTIFACT_SCHEMA_VERSION,
+            "generated_at": cls._now_iso(),
+            "mode": "apply" if apply else "dry-run",
+            "chapter_id": chapter_id or "",
+            "chunks": [],
+            "ok": True,
+            "errors": [],
+            "counts": {
+                "selected": 0, "confirmed": 0, "failed": 0,
+                "skipped": 0, "would_apply": 0, "applied": 0,
+                "no_change": 0, "dirty": 0,
+            },
+        }
+        selected_chunks = set()
+        if isinstance(chunks, str):
+            selected_chunks = {x.strip() for x in chunks.split(",") if x.strip()}
+        elif chunks:
+            selected_chunks = {str(x).strip() for x in chunks if str(x).strip()}
+
+        recall_paths = sorted(output_root.glob("ch*/*_reference_recall.json"))
+        if not recall_paths:
+            report["errors"].append("no_reference_recall_artifacts")
+            report["ok"] = False
+            cls._write_repair_reports(output_root, report)
+            return report
+
+        db_path = project_root / "db" / "decision_db.sqlite"
+        if not db_path.exists():
+            report["errors"].append(f"decision_db_missing:{db_path}")
+            report["ok"] = False
+            cls._write_repair_reports(output_root, report)
+            return report
+        workflow_path = project_root / "db" / "workflow.db"
+        scheduler = TaskScheduler(db_path=str(workflow_path)) if workflow_path.exists() else None
+        engine = DecisionEngine(
+            db_path=str(db_path),
+            scheduler_factory=(lambda: scheduler) if scheduler is not None else None,
+        )
+        agent = cls(engine, chapter_id=chapter_id or "repair", artifact_root=output_root)
+        agent._scheduler = scheduler
+
+        for recall_path in recall_paths:
+            chunk_id = recall_path.name.replace("_reference_recall.json", "")
+            artifact = cls._read_json(recall_path)
+            cid_chapter = str(artifact.get("chapter_id") or recall_path.parent.name)
+            if chapter_id and cid_chapter != chapter_id:
+                continue
+            if selected_chunks and chunk_id not in selected_chunks:
+                continue
+            report["counts"]["selected"] += 1
+            confirm_path = recall_path.parent / f"{chunk_id}_reference_confirm.json"
+            confirm_artifact = cls._read_json(confirm_path)
+            previous_status = str(
+                confirm_artifact.get("status")
+                or (cls._read_json(output_root / cls.CONFIRM_SUMMARY_NAME).get("chunks", {})
+                    .get(chunk_id, {}).get("status"))
+                or "missing"
+            )
+            if not force and previous_status in {
+                    "confirmed", "confirmed_no_thinking", "disabled_fallback_recall"}:
+                report["counts"]["skipped"] += 1
+                report["chunks"].append({
+                    "chunk_id": chunk_id, "chapter_id": cid_chapter,
+                    "status": "skipped_previous_status",
+                    "previous_status": previous_status,
+                })
+                continue
+
+            task = scheduler.get_task(chunk_id) if scheduler is not None else None
+            source_text = str(artifact.get("source_text") or "")
+            if not source_text and task:
+                source_text = str(task.get("text_content") or "")
+            if not source_text:
+                report["counts"]["failed"] += 1
+                report["chunks"].append({
+                    "chunk_id": chunk_id, "chapter_id": cid_chapter,
+                    "status": "failed_missing_source",
+                    "previous_status": previous_status,
+                })
+                continue
+            source_sha256 = cls._sha256_text(source_text)
+            artifact_source_sha256 = str(artifact.get("source_sha256") or "")
+            task_source_sha256 = str((task or {}).get("source_sha256") or "")
+            hash_mismatch = bool(
+                (artifact_source_sha256
+                 and artifact_source_sha256 != source_sha256)
+                or (task_source_sha256 and task_source_sha256 != source_sha256)
+            )
+            if hash_mismatch or (
+                    task and task.get("text_content")
+                    and str(task.get("text_content")) != source_text):
+                report["counts"]["failed"] += 1
+                report["chunks"].append({
+                    "chunk_id": chunk_id, "chapter_id": cid_chapter,
+                    "status": "failed_stale_source",
+                    "previous_status": previous_status,
+                    "computed_source_sha256": source_sha256,
+                    "artifact_source_sha256": artifact_source_sha256,
+                    "task_source_sha256": task_source_sha256,
+                    "source_hash_mismatch": hash_mismatch,
+                    "source_hash_verified": False,
+                })
+                continue
+            recall_data = artifact.get("data")
+            if not isinstance(recall_data, dict):
+                report["counts"]["failed"] += 1
+                report["chunks"].append({
+                    "chunk_id": chunk_id, "chapter_id": cid_chapter,
+                    "status": "failed_invalid_recall_artifact",
+                    "previous_status": previous_status,
+                })
+                continue
+
+            agent.chapter_id = cid_chapter
+            try:
+                confirmed = agent._run_confirm_stage(
+                    chunk_id, source_text, recall_data, persist=apply,
+                )
+            except Exception as exc:
+                confirmed = None
+                confirm_error = f"{type(exc).__name__}: {exc}"
+            else:
+                confirm_error = ""
+            if confirmed is None:
+                report["counts"]["failed"] += 1
+                report["chunks"].append({
+                    "chunk_id": chunk_id, "chapter_id": cid_chapter,
+                    "status": "confirm_failed", "previous_status": previous_status,
+                    "error": confirm_error,
+                })
+                continue
+
+            report["counts"]["confirmed"] += 1
+            references = confirmed.get("references") or []
+            entities = confirmed.get("entities") or []
+            changes, dropped = agent._preview_reference_changes(source_text, references)
+            entity_before = agent._entity_source_map()
+            predicted_entity_sources = cls._entity_change_sources(entities, entity_before)
+            actionable = [c for c in changes if not c.get("locked")]
+            item: Dict[str, Any] = {
+                "chunk_id": chunk_id,
+                "chapter_id": cid_chapter,
+                "previous_status": previous_status,
+                "source_sha256": source_sha256,
+                "source_hash_verified": bool(
+                    artifact_source_sha256 or task_source_sha256),
+                "confirm_status": confirmed.get("status"),
+                "attempts": confirmed.get("attempts") or [],
+                "decision_changes": changes,
+                "dropped_sources": dropped,
+                "entity_sources": predicted_entity_sources,
+                "dirty": {},
+            }
+            if not apply:
+                item["status"] = "would_apply" if (actionable or predicted_entity_sources) else "no_change"
+                report["counts"][item["status"]] += 1
+                report["chunks"].append(item)
+                continue
+
+            affected_sources: List[str] = []
+            affected_chunks = set()
+            apply_result = agent._apply_reference_entries(
+                chunk_id, source_text, references, entities,
+                allow_revision=True, include_current=True,
+            )
+            affected_sources.extend(apply_result.get("changed_sources") or [])
+            entity_after = agent._entity_source_map()
+            actual_entity_sources: List[str] = []
+            for canonical, names in entity_after.items():
+                if canonical not in entity_before or set(names) != set(entity_before.get(canonical) or []):
+                    actual_entity_sources.extend(names)
+                    actual_entity_sources.extend(entity_before.get(canonical) or [])
+            affected_sources.extend(actual_entity_sources)
+            for source in dict.fromkeys(affected_sources):
+                affected_chunks.update(agent._find_chunks_containing(source))
+            if affected_sources:
+                affected_chunks.add(chunk_id)
+            if affected_chunks and scheduler is not None:
+                ordered = sorted(affected_chunks)
+                engine.take_pending_backtracks(ordered)
+                item["dirty"] = scheduler.trigger_backtrack(ordered)
+                report["counts"]["dirty"] += len(item["dirty"].get("dirty") or [])
+            item.update({
+                "status": "applied" if affected_sources else "no_change",
+                "affected_sources": list(dict.fromkeys(affected_sources)),
+                "affected_chunks": sorted(affected_chunks),
+                "locked_sources": apply_result.get("locked_sources") or [],
+            })
+            report["counts"][item["status"]] += 1
+            report["chunks"].append(item)
+
+        report["ok"] = report["counts"]["failed"] == 0
+        cls._write_repair_reports(output_root, report)
+        return report
+
+    @classmethod
+    def _write_repair_reports(cls, output_root: Path, report: Dict[str, Any]) -> None:
+        output_root = Path(output_root)
+        output_root.mkdir(parents=True, exist_ok=True)
+        json_path = output_root / "reference_repair_report.json"
+        md_path = output_root / "reference_repair_report.md"
+        tmp = json_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, json_path)
+        counts = report.get("counts") or {}
+        lines = [
+            "# Reference Confirmation Repair",
+            "",
+            f"- mode: {report.get('mode')}",
+            f"- ok: {report.get('ok')}",
+            f"- selected: {counts.get('selected', 0)}",
+            f"- confirmed: {counts.get('confirmed', 0)}",
+            f"- failed: {counts.get('failed', 0)}",
+            f"- would_apply: {counts.get('would_apply', 0)}",
+            f"- applied: {counts.get('applied', 0)}",
+            f"- no_change: {counts.get('no_change', 0)}",
+            f"- dirty: {counts.get('dirty', 0)}",
+            "",
+            "| chunk | status | changes | dirty |",
+            "|---|---|---:|---:|",
+        ]
+        for item in report.get("chunks") or []:
+            lines.append(
+                f"| {item.get('chunk_id')} | {item.get('status')} | "
+                f"{len(item.get('decision_changes') or [])} | "
+                f"{len((item.get('dirty') or {}).get('dirty') or [])} |"
+            )
+        md_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     def process_chunk(self, chunk_id: str, text_chunk: str, affected_chunks: List[str] = None):
         """处理单个文本块，识别典故并自动写入决策引擎，同时登记实体到注册表"""
@@ -3345,13 +4309,17 @@ Schema 如下：
         parsed_data = self._parse_and_clean_json(raw_output)
         references = parsed_data.get("references", [])
         entities = parsed_data.get("entities", [])
+        self._persist_recall_artifact(
+            chunk_id, text_chunk, parsed_data,
+            model_name=model_name, params=params,
+        )
 
         # Round 118 P1-3: 两阶段 — DeepSeek 高召回初筛 + MiniMax 逐条复核定稿。
-        # 确认失败/禁用时静默回退召回结果（绝不丢数据）。
+        # 确认失败/禁用时 fail-open 回退召回结果，但状态与诊断落盘，绝不静默。
         confirmed = self._run_confirm_stage(chunk_id, text_chunk, parsed_data)
         if confirmed is not None:
             print(
-                f"🔬 [Reference Agent] 两阶段确认: references "
+                f"🔬 [Reference Agent] 两阶段确认[{confirmed.get('status', 'confirmed')}]: references "
                 f"{len(references)}→{len(confirmed['references'])}, entities "
                 f"{len(entities)}→{len(confirmed['entities'])}"
             )
@@ -3363,48 +4331,12 @@ Schema 如下：
             print("  未发现深度典故或实体。")
             return
 
-        # 3. 将决策写入 Decision DB (Level 2: 典故)
-        for ref in references:
-            source = ref.get("source_text")
-            translation = ref.get("translated_term")
-            strategy = ref.get("strategy")
-            reason = f"【来源】{ref.get('allusion_target')} | 【策略】{strategy} | 【依据】{ref.get('reason')}"
-
-            if source and translation:
-                # L1 原文 attestation：source_text 必须是当前 chunk 原文中的
-                # 连续片段（空白/弯引号归一后）。模型曾把章节标题与双关
-                # 拼成 "Mr. Hyde ... Mr. Seek" 这种原文不存在的合成 key，
-                # 再因含大写词被升为 TERMINOLOGY；这种无出处硬约束会污染
-                # 全书名称统一，必须在写 Decision DB 前丢弃。
-                if not alias_attested_in_text(str(source), text_chunk):
-                    print(
-                        f"  ℹ️ [Reference Agent] 丢弃无原文出处的考据: "
-                        f"{str(source)[:80]}",
-                        file=sys.stderr,
-                    )
-                    continue
-                # 扫描全章所有包含该 source_text 的 chunk
-                all_affected = self._find_chunks_containing(source)
-                if affected_chunks:
-                    all_affected = list(set(all_affected) | set(affected_chunks))
-                # The current chunk is still at EXTRACTING_TERMS and will use
-                # this Decision in its own translation later in the same run.
-                # Queueing it now guarantees a redundant DIRTY rerun after it
-                # completes.  Only *other* completed chunks need backtracking.
-                all_affected = [cid for cid in all_affected
-                                if str(cid) != str(chunk_id)]
-
-                self.db.add_decision(
-                    level=self._reference_decision_level(ref),
-                    source=source,
-                    translation=translation,
-                    reason=reason,
-                    affected_chunks=all_affected,
-                )
-
-        # 4. 登记实体到 entity_registry (增量构建全书实体知识库)
-        if entities:
-            self._register_entities(chunk_id, entities, text_chunk)
+        # 3/4. 写 Decision DB + 登记 entity_registry（L1 原文 attestation 在
+        # _apply_reference_entries 内统一执行）。
+        self._apply_reference_entries(
+            chunk_id, text_chunk, references, entities,
+            affected_chunks=affected_chunks,
+        )
 
     def _register_entities(self, chunk_id: str, entities: List[Dict],
                            source_text: str = None):
@@ -6448,7 +7380,10 @@ class TranslationPipeline:
         # an uncovered pun.  Normalize whitespace only for this
         # substring probe -- the original source is passed to translation
         # unchanged.
-        src_lower = re.sub(r"\s+", " ", str(source_text or "")).lower()
+        src_lower = re.sub(
+            r"\s+", " ",
+            strip_dehyphen_marks(str(source_text or "")),
+        ).lower()
         n = 0
         for item in watch:
             if not isinstance(item, dict):
@@ -6512,7 +7447,10 @@ class TranslationPipeline:
             pass
         guide = getattr(self, "style_guide", None)
         if isinstance(guide, dict) and source_text:
-            src_lower = re.sub(r"\s+", " ", str(source_text or "")).lower()
+            src_lower = re.sub(
+                r"\s+", " ",
+                strip_dehyphen_marks(str(source_text or "")),
+            ).lower()
             for item in (guide.get("pun_watchlist") or []):
                 if not isinstance(item, dict):
                     continue
@@ -12736,8 +13674,8 @@ def main():
     import argparse
     parser = argparse.ArgumentParser(description="SagaTrans — AI 文学语义编译系统")
     parser.add_argument("command", nargs="?", default="pipeline",
-                        choices=["pipeline", "init", "golden", "golden-gate", "memory", "debug", "split", "consistency", "consolidate", "finalize", "lint", "gate", "style-profile", "story-graph", "story-graph-query", "setup-payoff-audit", "drift-audit", "notes-normalize", "proofread", "book-repair", "book-link-audit", "pending-reconcile", "name-only-fastpath", "completed-name-repair", "confirmed-term-drift-repair", "name-authority-audit", "name-authority-align", "decision-authority-align", "decision-target-authority-repair", "locked-target-authority-repair", "term-form-audit", "locked-target-authority-audit", "term-form-contract", "query-gold-set", "requeue", "rescue", "qa-report", "recalibrate-critic", "usage-report", "usage-reconcile"],
-                        help="执行命令: pipeline (默认), init, golden, golden-gate, memory, debug, split, consistency, consolidate, finalize, lint, gate, style-profile, story-graph, story-graph-query, setup-payoff-audit, drift-audit, notes-normalize, proofread, book-repair, book-link-audit, pending-reconcile, name-only-fastpath, completed-name-repair, confirmed-term-drift-repair, name-authority-audit, name-authority-align, decision-authority-align, decision-target-authority-repair, locked-target-authority-repair, term-form-audit, locked-target-authority-audit, term-form-contract, query-gold-set, requeue, rescue, qa-report, recalibrate-critic, usage-report, usage-reconcile")
+                        choices=["pipeline", "init", "golden", "golden-gate", "memory", "debug", "split", "consistency", "consolidate", "finalize", "lint", "gate", "style-profile", "story-graph", "story-graph-query", "setup-payoff-audit", "drift-audit", "notes-normalize", "proofread", "book-repair", "book-link-audit", "pending-reconcile", "name-only-fastpath", "completed-name-repair", "confirmed-term-drift-repair", "name-authority-audit", "name-authority-align", "decision-authority-align", "decision-target-authority-repair", "locked-target-authority-repair", "term-form-audit", "locked-target-authority-audit", "term-form-contract", "query-gold-set", "reference-repair", "requeue", "rescue", "qa-report", "recalibrate-critic", "usage-report", "usage-reconcile"],
+                        help="执行命令: pipeline (默认), init, golden, golden-gate, memory, debug, split, consistency, consolidate, finalize, lint, gate, style-profile, story-graph, story-graph-query, setup-payoff-audit, drift-audit, notes-normalize, proofread, book-repair, book-link-audit, pending-reconcile, name-only-fastpath, completed-name-repair, confirmed-term-drift-repair, name-authority-audit, name-authority-align, decision-authority-align, decision-target-authority-repair, locked-target-authority-repair, term-form-audit, locked-target-authority-audit, term-form-contract, query-gold-set, reference-repair, requeue, rescue, qa-report, recalibrate-critic, usage-report, usage-reconcile")
     parser.add_argument("--chapter", default="ch01", help="章节 ID (默认: ch01)")
     parser.add_argument("--chapters", default=None,
                         help="style-profile 命令：抽样章节，逗号分隔（默认均匀抽 5 章）")
@@ -12804,7 +13742,7 @@ def main():
     parser.add_argument("--review-dirty-path", default="output/review_dirty.json",
                         help="pipeline --fix-from-review：review_dirty JSON 路径（默认 output/review_dirty.json）")
     parser.add_argument("--force", action="store_true",
-                        help="强制重新初始化（init）或强制重审已校准报告（recalibrate-critic）")
+                        help="强制重新初始化（init）、重审已校准报告（recalibrate-critic）或重跑已确认的 reference-repair")
     # 新增：split 命令专用参数
     parser.add_argument("--input", help="split 命令：输入文件路径（EPUB/TXT/MD）")
     parser.add_argument("--input-dir", default="input", help="split 命令：输出目录（默认 input/）")
@@ -12815,7 +13753,7 @@ def main():
     parser.add_argument("--min-chapter-size", type=int, default=1000,
                         help="split 命令：短于此字数的章节会被合并到下一章（默认 1000）")
     parser.add_argument("--apply", action="store_true",
-                        help="consistency / notes-normalize / proofread / book-repair：执行自动修正；book-repair 只做有 source/raw/literary 证据的确定性修复")
+                        help="consistency / notes-normalize / proofread / book-repair / reference-repair：执行自动修正；book-repair 只做有 source/raw/literary 证据的确定性修复")
     parser.add_argument("--safe-only", action="store_true",
                         help="pending-reconcile --apply：只消费 satisfied / 已 DIRTY 的 covered，outstanding 一律保留且不触发 DIRTY")
     parser.add_argument("--locked-target-only", action="store_true",
@@ -12835,7 +13773,7 @@ def main():
     parser.add_argument("--max-rounds", type=int, default=3,
                         help="consolidate 命令：最大收敛轮数（默认 3）")
     parser.add_argument("--chunks", default=None,
-                        help="requeue 命令：逗号分隔的 chunk_id；与 --from-ledger 二选一或并用")
+                        help="requeue/reference-repair 命令：逗号分隔的 chunk_id；requeue 可与 --from-ledger 并用")
     parser.add_argument("--from-ledger", action="store_true",
                         help="requeue 命令：从 output/rescue/failure_ledger.jsonl 选取仍隔离的 PF 块")
     parser.add_argument("--all", action="store_true",
@@ -14031,6 +14969,32 @@ def main():
                 for _rc_err in _rc_res["errors"][:12]:
                     print(f"   ❌ {_rc_err}", file=sys.stderr)
             sys.exit(0 if _rc_res.get("ok") else 1)
+        elif args.command == "reference-repair":
+            from src.agents.reference_agent import ReferenceAgent
+
+            _rr_root = Path(__file__).resolve().parent.parent
+            _rr_res = ReferenceAgent.run_repair(
+                root=_rr_root,
+                chapter_id=None if args.all else args.chapter,
+                chunks=args.chunks,
+                apply=bool(args.apply),
+                force=bool(args.force),
+            )
+            _rr_counts = _rr_res.get("counts") or {}
+            print(
+                f"🧪 reference-repair({_rr_res.get('mode')}): "
+                f"selected={_rr_counts.get('selected', 0)} "
+                f"confirmed={_rr_counts.get('confirmed', 0)} "
+                f"failed={_rr_counts.get('failed', 0)} "
+                f"would_apply={_rr_counts.get('would_apply', 0)} "
+                f"applied={_rr_counts.get('applied', 0)} "
+                f"no_change={_rr_counts.get('no_change', 0)} "
+                f"dirty={_rr_counts.get('dirty', 0)}"
+            )
+            for _rr_err in (_rr_res.get("errors") or [])[:12]:
+                print(f"   ❌ {_rr_err}", file=sys.stderr)
+            print(f"   报告: {_rr_root / 'output' / 'reference_repair_report.json'}")
+            sys.exit(0 if _rr_res.get("ok") else 1)
         elif args.command == "usage-report":
             from src.usage_ledger import (
                 build_usage_report,
@@ -18907,9 +19871,13 @@ def run_final_gate(
        运行日志封存证据均可从当前磁盘复算一致
     ⑬ pending_backtrack 不变量：不存在未解释的 outstanding/blocked/orphan；
        covered/satisfied 也必须由受控路径消费
-    ⑭ LLM 使用账本：凡 critic 报告记录了 System One logical_call_id 的，
-        必须能在 append-only 账本中核到同源 token 记录（防止成本与校准
-        证据链静默断裂）
+    ⑭ LLM 使用账本：当前 workflow 任务内的 critic 报告若记录了 System One
+        logical_call_id，必须能在 append-only 账本中核到同源 token 记录
+        （防止成本与校准证据链静默断裂）
+    ⑮ 工作队列源文一致性：按当前 input/ 重新切分，逐块核对 workflow.db
+        的 text_content；章号复用不得把旧书 COMPLETED 当作新书已完成
+    ⑯ 风格剖面新鲜度：profile 必须记录并匹配当前全书章源哈希
+    ⑰ 决策源文出处：Decision DB 的 source_key 必须仍存在于当前书源中
     任一为红 → ok=False（translate_book.sh 以非零退出中止 / ⛔）。
     """
     root = Path(project_root) if project_root else Path(__file__).resolve().parent.parent
@@ -19133,7 +20101,6 @@ def run_final_gate(
     _evidence_errors = []
     _calibrated_n = 0
     _multi_batch_calibrated = 0
-    _usage_diag_candidates = 0
     _critic_evidence_error = None
     try:
         from src.recalibrate import critic_evidence_state as _critic_evidence_state
@@ -19161,8 +20128,6 @@ def run_final_gate(
         _bp = str((_report or {}).get("_backend_path") or "unknown")
         _backend_counts[_bp] = _backend_counts.get(_bp, 0) + 1
         _diag = (_report or {}).get("_backend_diagnostics") or {}
-        if str(_diag.get("logical_call_id") or "").strip():
-            _usage_diag_candidates += 1
         if _critic_evidence_state is not None:
             try:
                 _evidence = _critic_evidence_state(
@@ -19215,16 +20180,25 @@ def run_final_gate(
     # ⑭ 成本账本同源性：System One 报告一旦带有 logical_call_id，就必须在
     # append-only 账本中存在同 id 的 provider_usage 记录。该检查不替代译审
     # 质量判定，只保证“零人工审核”下不会有整本成本与调用证据静默丢失。
+    # 只要存在当前任务就执行核验：任务内没有 logical_call_id 的历史报告
+    # 进入 warning、不进入覆盖率分母，避免“整章都缺字段”时静默绕过 ⑭。
     _usage_enforce = bool(gate_cfg.get("enforce_usage_ledger", True))
-    if _usage_diag_candidates:
+    if task_ids:
         try:
             from src.usage_ledger import reconcile_usage_ledger as _reconcile_usage
-            _usage_rec = _reconcile_usage(root=root, require_critic=True)
+            _usage_rec = _reconcile_usage(
+                root=root,
+                require_critic=True,
+                require_identified_critic=True,
+                critic_chunk_ids=[_cid for _ch, _cid in task_ids],
+            )
             _usage_summary = {
                 "ok": bool(_usage_rec.get("ok")),
                 "provider_calls": int(_usage_rec.get("provider_usage_calls") or 0),
                 "critic_covered": int(_usage_rec.get("critic_covered") or 0),
                 "critic_reports": int(_usage_rec.get("critic_reports") or 0),
+                "critic_identified_reports": int(
+                    _usage_rec.get("critic_identified_reports") or 0),
                 "warning_count": int(_usage_rec.get("warning_count") or 0),
                 "failures": list(_usage_rec.get("failures") or [])[:5],
                 "warnings": list(_usage_rec.get("warnings") or [])[:5],
@@ -19234,7 +20208,8 @@ def run_final_gate(
                 _msg = (
                     "⑭ LLM 使用账本未闭环: "
                     f"critic 覆盖 {_usage_summary['critic_covered']}/"
-                    f"{_usage_summary['critic_reports']}, "
+                    f"{_usage_summary['critic_identified_reports']}"
+                    f"（任务内报告 {_usage_summary['critic_reports']}）, "
                     f"provider_calls={_usage_summary['provider_calls']}, "
                     f"warnings={_usage_summary['warning_count']}"
                 )
@@ -19510,6 +20485,89 @@ def run_final_gate(
         stats["pending_backtrack"] = {"error": str(_pb_exc)}
         failures.append(f"⑬ pending_backtrack 审计异常: {_pb_exc}")
 
+    _gate_input_chapters = sorted((root / "input").glob("ch*.md"))
+
+    # ⑮ 章号复用防线：直接重算当前 input 的 chunk 契约，与 workflow.db 逐块比对。
+    try:
+        from src.artifact_freshness import workflow_source_freshness
+        _wf_cfg = _config.chunker
+        _wf = workflow_source_freshness(
+            db_file, root / "input",
+            soft_limit=_wf_cfg.get("soft_limit", 1000),
+            hard_limit=_wf_cfg.get("hard_limit", 2500),
+        )
+        _wf_details = _wf.get("details") or {}
+        _wf_counts = _wf_details.get("counts") or {}
+        stats["workflow_source"] = {
+            "status": _wf.get("status"),
+            "reasons": _wf.get("reasons") or [],
+            **{k: int(v or 0) for k, v in _wf_counts.items()},
+        }
+        if not _gate_input_chapters:
+            # Minimal unit fixtures and uninitialised projects have no book
+            # source; there is no identity contract to compare.
+            stats["workflow_source"] = {"status": "not_applicable", **{
+                k: int(v or 0) for k, v in _wf_counts.items()}}
+        elif not _wf.get("ok"):
+            _bad = (_wf_details.get("mismatched_chunks") or [])[:8]
+            _bad_ids = [f"{x.get('chunk_id')}({x.get('reason')})" for x in _bad]
+            failures.append(
+                "⑮ workflow.db 与当前章源不一致: "
+                f"mismatch={_wf_counts.get('mismatched', 0)}, "
+                f"missing={_wf_counts.get('missing', 0)}, "
+                f"extra={_wf_counts.get('extra', 0)}, "
+                f"extra_chapters={_wf_details.get('extra_chapters') or []}; "
+                f"样例={_bad_ids}"
+            )
+    except Exception as _wf_exc:
+        stats["workflow_source"] = {"error": str(_wf_exc)}
+        failures.append(f"⑮ 工作队列源文一致性核验异常: {_wf_exc}")
+
+    # ⑯ 风格剖面必须绑定当前全书，不得沿用上一本书的 profile。
+    try:
+        from src.artifact_freshness import profile_source_freshness
+        from src.style_profiler import load_profile
+        _profile_path = root / "input" / "book_profile.json"
+        _profile = load_profile(_profile_path) if _profile_path.exists() else None
+        _pf = profile_source_freshness(_profile, root)
+        stats["profile_source"] = {
+            "status": (_pf.get("status") if _gate_input_chapters
+                       else "not_applicable"),
+            "reasons": _pf.get("reasons") or [] if _gate_input_chapters else [],
+            "details": _pf.get("details") or {},
+        }
+        if _gate_input_chapters and not _pf.get("ok"):
+            failures.append(
+                "⑯ 风格剖面与当前章源不匹配: "
+                f"status={_pf.get('status')}, reasons={_pf.get('reasons')}; "
+                "先重跑 style-profile --force"
+            )
+    except Exception as _pf_exc:
+        stats["profile_source"] = {"error": str(_pf_exc)}
+        failures.append(f"⑯ 风格剖面新鲜度核验异常: {_pf_exc}")
+
+    # ⑰ Decision DB 是全书硬事实源；源键已不在当前书中的条目属于跨书残留。
+    try:
+        from src.artifact_freshness import decision_source_freshness
+        _ds = decision_source_freshness(
+            root / "db" / "decision_db.sqlite", root / "input")
+        _ds_details = _ds.get("details") or {}
+        stats["decision_source"] = {
+            "status": _ds.get("status"),
+            "reasons": _ds.get("reasons") or [],
+            "absent": int(_ds_details.get("absent_count") or 0),
+        }
+        _decision_db_exists = (root / "db" / "decision_db.sqlite").exists()
+        if _gate_input_chapters and _decision_db_exists and not _ds.get("ok"):
+            _sample = [str(x.get("id")) for x in (_ds_details.get("absent") or [])[:8]]
+            failures.append(
+                "⑰ Decision DB 存在当前书源中找不到的 source_key: "
+                f"{_ds_details.get('absent_count', 0)} 条；样例 id={_sample}"
+            )
+    except Exception as _ds_exc:
+        stats["decision_source"] = {"error": str(_ds_exc)}
+        failures.append(f"⑰ 决策源文出处核验异常: {_ds_exc}")
+
     if stats["tasks"] == 0 and db_file.exists():
         failures.append("① workflow.db 无任务行（未 init？）")
 
@@ -19586,9 +20644,29 @@ def run_final_gate(
         print(f"  ⑭ 使用账本: 异常 {_ul_stats['error']}")
     elif _ul_stats:
         print(f"  ⑭ 使用账本: critic={_ul_stats.get('critic_covered', 0)}/"
-              f"{_ul_stats.get('critic_reports', 0)}, "
+              f"{_ul_stats.get('critic_identified_reports', 0)}"
+              f"（任务内报告 {_ul_stats.get('critic_reports', 0)}）, "
               f"provider_calls={_ul_stats.get('provider_calls', 0)}, "
               f"warnings={_ul_stats.get('warning_count', 0)}")
+    _ws = stats.get("workflow_source") or {}
+    if _ws.get("error"):
+        print(f"  ⑮ 工作队列源文: 异常 {_ws['error']}")
+    else:
+        print(f"  ⑮ 工作队列源文: status={_ws.get('status', '-')}, "
+              f"mismatch={_ws.get('mismatched', 0)}, missing={_ws.get('missing', 0)}, "
+              f"extra={_ws.get('extra', 0)}")
+    _pfs = stats.get("profile_source") or {}
+    if _pfs.get("error"):
+        print(f"  ⑯ 风格剖面: 异常 {_pfs['error']}")
+    else:
+        print(f"  ⑯ 风格剖面: status={_pfs.get('status', '-')}, "
+              f"reasons={_pfs.get('reasons') or []}")
+    _dss = stats.get("decision_source") or {}
+    if _dss.get("error"):
+        print(f"  ⑰ 决策源文: 异常 {_dss['error']}")
+    else:
+        print(f"  ⑰ 决策源文: status={_dss.get('status', '-')}, "
+              f"absent={_dss.get('absent', 0)}")
     for f in failures:
         print(f"  ❌ {f}")
     if result["ok"]:
@@ -19610,7 +20688,7 @@ _MUTATING_COMMANDS = {"pipeline", "init", "split", "style-profile", "story-graph
                       "decision-authority-align",
                       "decision-target-authority-repair", "term-form-contract",
                       "query-gold-set", "locked-target-authority-repair",
-                      "confirmed-term-drift-repair"}
+                      "confirmed-term-drift-repair", "reference-repair"}
 
 
 _SIGINT_WARNED = False
@@ -20537,7 +21615,7 @@ _BOLD_LEAD_RE = re.compile(r'^\s*\*\*([^*]{1,40})\*\*\s*[：:]\s*\S')
 _BRACKET_DEF_RE = re.compile(r'^\s*[\[［](\d{1,3})[\]］]\s*(\S.*)$')
 
 
-_CHAPTER_HEAD_RE = re.compile(r'^\s*#?\s*第[一二三四五六七八九十百千零〇\d]+\s*[章.。．]')
+_CHAPTER_HEAD_RE = re.compile(r'^\s*#{0,6}\s*第[一二三四五六七八九十百千零〇\d]+\s*[章.。．]')
 
 
 _DANGLING_RE = re.compile(r'[：:]\s*——\s*$')
@@ -20626,6 +21704,10 @@ _PART_HEAD_RE = re.compile(r'^\s*#\s*第[一二三四五六七八九十百千零
 
 _HEADING_STYLE_RE = re.compile(
     r'^#\s*第[一二三四五六七八九十百千零〇\d]+\s*(?:章|部|卷|篇|节)(?:\s|$|[（(])')
+
+
+_LEADING_TITLE_SEP_RE = re.compile(
+    r'^\s*(?:(?:=\s*){3,}|(?:\*\s*){3,}|-{3,})\s*$')
 
 
 _NOTE_MERGE_STOP = {
@@ -21283,7 +22365,7 @@ def chapter_heading(project_root, chapter_id: str, style: str = None) -> str:
             text = ""
         for line in text.split('\n')[:20]:
             m = re.match(
-                r'^#?\s*(第[一二三四五六七八九十百千零〇\d]+\s*'
+                r'^#{0,6}\s*(第[一二三四五六七八九十百千零〇\d]+\s*'
                 r'[章部卷篇节](?:\s+[^\n]{1,50})?)\s*$',
                 line.strip())
             if m and len(m.group(1)) <= 60:
@@ -22066,16 +23148,41 @@ def notes_normalize_outputs(project_root=None, output_dir=None, apply: bool = Fa
 
 
 def postprocess_chunk_text(text: str, chapter_id: str, chunk_idx: int) -> str:
-    """merge 前处理：剥离页眉/版本行残留 + chunk 内嵌章节标题行。"""
+    """merge 前处理：剥离页眉/版本行残留 + chunk 内嵌章节标题行。
+
+    EPUB part-opening pages often repeat the part title twice (heading image
+    alt text plus the visible title) and add a decorative ``= = = =`` rule.
+    The merge layer already writes one canonical H1 via ``chapter_heading``;
+    keeping the rest produces a visible duplicate heading block.  A short
+    leading line is therefore retained once and dropped on repetition.  The
+    block closes at the first real body line, so ordinary prose is untouched.
+    """
+    try:
+        chunk_idx = int(chunk_idx)
+    except (TypeError, ValueError):
+        chunk_idx = 0
     out = []
-    leading_heading_block = True
+    # Only chunk 0 can carry the duplicated chapter/part title block.  Later
+    # chunks may legitimately *start* with a section heading (``## 帝国术语``
+    # or a glossary ``### 人物``); stripping those silently deleted appendix
+    # headings from the merged book (Round 166 regression caught by comparing
+    # H2/H3 counts before and after merge).
+    leading_heading_block = (chunk_idx == 0)
     leading_titles = set()
+    leading_short: list = []
     for line in text.split('\n'):
         s = line.strip()
         if _FRONTMATTER_LINE_RE.match(s):
             continue
-        if _CHAPTER_HEAD_RE.match(s) or _PART_HEAD_RE.match(s):
+        if _CHAPTER_HEAD_RE.match(s):
             continue
+        if _PART_HEAD_RE.match(s) and leading_heading_block:
+            # 部/卷/篇/节标题：首次出现保留一次，重复块才剥离。EPUB 开篇页
+            # 常把同一部标题重复成“# 第一卷 / 第一卷”；如果无条件按
+            # _PART_HEAD_RE 剥离，会把正文里的“第一部 山间小屋”也误删。
+            candidate = s.lstrip('#').strip()
+            if candidate in leading_titles or candidate in leading_short:
+                continue
         # chunk 0 常带译者自行补的部/卷副标题（如 "# 沙丘"）。merge 层
         # 已用 chapter_heading() 生成唯一规范 H1；正文开始前的自由 H1
         # 一律剥离，避免成书出现第二个无编号章节标题。正文开始后的行
@@ -22084,18 +23191,40 @@ def postprocess_chunk_text(text: str, chapter_id: str, chunk_idx: int) -> str:
             if not s:
                 out.append(line)
                 continue
-            if s.startswith('# '):
-                leading_titles.add(s[2:].strip())
+            if s.startswith('#'):
+                m = re.match(r'^(#{1,6})\s+(.+?)\s*$', s)
+                if m:
+                    level = len(m.group(1))
+                    title = m.group(2).strip()
+                    if level == 1 or title in leading_titles:
+                        leading_titles.add(title)
+                        continue
+                # A real H2/H3 section heading is content, not a title block.
+                leading_heading_block = False
+                out.append(line)
                 continue
-            # 首个 H1 常被译者复制成无 # 的标题行或 H2；同一标题在
-            # 正文开始前只保留 merge 层生成的那一个 H1。
+            if _LEADING_TITLE_SEP_RE.match(s):
+                continue
+            # A bare numbered part heading ("第一卷") is only safe to drop
+            # inside chunk 0's title block.  Headings with title text
+            # ("第一部 山间小屋") are retained once as ``leading_short``;
+            # ordinary body lines are preserved.
+            if re.match(
+                    r'^第[一二三四五六七八九十百千零〇\d]+\s*[章部卷篇节]\s*$',
+                    s):
+                continue
             m = re.match(r'^##\s+(.+?)\s*$', s)
             candidate = m.group(1).strip() if m else s
-            if candidate in leading_titles:
+            if candidate in leading_titles or candidate in leading_short:
+                continue
+            if (len(candidate) <= 30
+                    and not re.search(r'[。！？；：，,.!?;:]', candidate)):
+                leading_short.append(candidate)
+                out.append(line)
                 continue
             leading_heading_block = False
         out.append(line)
-    return '\n'.join(out)
+    return re.sub(r'\n{3,}', '\n\n', '\n'.join(out)).lstrip('\n')
 
 
 def sup_run_to_int(run: str) -> int:
@@ -22830,6 +23959,10 @@ def record_llm_call(
     status: str = "ok",
     http_status: Any = None,
     latency_ms: Any = None,
+    finish_reason: Any = None,
+    reasoning_chars: Any = None,
+    content_chars: Any = None,
+    error_class: str = "",
     prompt: Any = None,
     response: Any = None,
     effort: Any = None,
@@ -22917,6 +24050,14 @@ def record_llm_call(
         "status": str(status or ""),
         "http_status": _usage_optional_int(http_status),
         "latency_ms": _usage_optional_int(latency_ms),
+        # Additive fields (schema v1 stays readable): a 200 response can fail
+        # after consuming the completion budget.  Without finish_reason and
+        # reasoning/content lengths the ledger cannot distinguish "model
+        # refused" from "reasoning consumed every completion token".
+        "finish_reason": str(finish_reason) if finish_reason is not None else None,
+        "reasoning_chars": _usage_optional_int(reasoning_chars),
+        "content_chars": _usage_optional_int(content_chars),
+        "error_class": str(error_class or ""),
         "question_count": _usage_optional_int(question_count),
         "prompt_sha256": prompt_sha,
         "prompt_chars": prompt_chars,
@@ -23136,6 +24277,8 @@ def reconcile_usage_ledger(
     root: Optional[Path] = None,
     ledger_path: Optional[Path] = None,
     require_critic: bool = False,
+    require_identified_critic: bool = False,
+    critic_chunk_ids: Optional[Sequence[str]] = None,
     chapter_id: str = "",
     chunk_id: str = "",
     run_id: str = "",
@@ -23145,6 +24288,10 @@ def reconcile_usage_ledger(
     chapter_id = str(chapter_id or "").strip()
     chunk_id = str(chunk_id or "").strip()
     run_id = str(run_id or "").strip()
+    critic_ids = {
+        str(value).strip() for value in (critic_chunk_ids or [])
+        if str(value).strip()
+    }
     for name, value in (("chapter_id", chapter_id), ("chunk_id", chunk_id),
                         ("run_id", run_id)):
         if value and not _USAGE_SCOPE_ID_RE.fullmatch(value):
@@ -23183,6 +24330,7 @@ def reconcile_usage_ledger(
             by_chunk.setdefault(row_chunk_id, []).append(row)
 
     critic_reports = 0
+    critic_identified_reports = 0
     critic_covered = 0
     critic_mismatches: List[Dict[str, Any]] = []
     output_root = root / "output"
@@ -23196,18 +24344,22 @@ def reconcile_usage_ledger(
         report_chunk_id = report_path.name[: -len("_critic_report.json")]
         if chunk_id and report_chunk_id != chunk_id:
             continue
+        if critic_ids and report_chunk_id not in critic_ids:
+            continue
         critic_reports += 1
         try:
             report = json.loads(report_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             warnings.append(f"critic 报告不可读: {report_path}")
             continue
+        diag = report.get("_backend_diagnostics") or {}
+        expected_logical_id = str(diag.get("logical_call_id") or "")
+        if expected_logical_id:
+            critic_identified_reports += 1
         rows = by_chunk.get(report_chunk_id) or []
         if not rows:
             warnings.append(f"{report_chunk_id}: ledger 无当前可核对的 System One 记录")
             continue
-        diag = report.get("_backend_diagnostics") or {}
-        expected_logical_id = str(diag.get("logical_call_id") or "")
         if not expected_logical_id:
             warnings.append(
                 f"{report_chunk_id}: critic 报告缺少 logical_call_id，不能证明与账本同源"
@@ -23242,9 +24394,12 @@ def reconcile_usage_ledger(
             })
     if critic_mismatches:
         failures.append(f"{len(critic_mismatches)} 个 critic 报告的 token 与账本不一致")
-    if require_critic and critic_covered < critic_reports:
+    coverage_denominator = (
+        critic_identified_reports if require_identified_critic else critic_reports
+    )
+    if require_critic and critic_covered < coverage_denominator:
         failures.append(
-            f"critic 账本覆盖率不足: {critic_covered}/{critic_reports}"
+            f"critic 账本覆盖率不足: {critic_covered}/{coverage_denominator}"
         )
 
     return {
@@ -23254,10 +24409,13 @@ def reconcile_usage_ledger(
         "filters": {
             "chapter_id": chapter_id, "chunk_id": chunk_id, "run_id": run_id,
             "require_critic": bool(require_critic),
+            "require_identified_critic": bool(require_identified_critic),
+            "critic_chunk_ids": sorted(critic_ids),
         },
         "ledger_stats": stats,
         "provider_usage_calls": len(provider_rows),
         "critic_reports": critic_reports,
+        "critic_identified_reports": critic_identified_reports,
         "critic_covered": critic_covered,
         "critic_mismatches": critic_mismatches[:50],
         "failures": failures,
@@ -24722,6 +25880,249 @@ def chapter_manifest(input_dir: Path) -> Dict[str, Dict[str, Any]]:
 def chapter_hash_map(input_dir: Path) -> Dict[str, str]:
     """Compact ``chapter_id -> sha256`` map used by profile/graph artifacts."""
     return {cid: rec["sha256"] for cid, rec in chapter_manifest(input_dir).items()}
+
+
+def normalize_source_for_match(text: str) -> str:
+    """Normalize source prose for deterministic provenance comparisons.
+
+    This intentionally changes only representation, never word identity:
+    Unicode compatibility forms, smart punctuation, soft hyphens/BOMs and
+    whitespace are folded.  It is used to decide whether a Decision DB source
+    key still has an observable origin in the current book.
+    """
+    value = unicodedata.normalize("NFKC", str(text or "")).casefold()
+    value = (value.replace("’", "'").replace("‘", "'")
+                  .replace("“", '"').replace("”", '"')
+                  .replace("–", "-").replace("—", "-")
+                  .replace("‐", "-").replace("‑", "-"))
+    value = value.replace("\u00ad", "").replace("\ufeff", "")
+    # EPUB soft-hyphen markers (``Feyd-?Rautha``) are representation, not word
+    # identity; fold them before provenance comparison so a canonical Decision
+    # key is not reported as cross-book residue.
+    value = re.sub(r"-\?|\?-", "-", value)
+    return re.sub(r"\s+", " ", value).strip()
+
+
+def workflow_source_freshness(
+    workflow_db: Path,
+    input_dir: Path,
+    *,
+    soft_limit: Optional[int] = None,
+    hard_limit: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Recompute chapter chunking and compare it byte-for-byte with the DB rows.
+
+    Chapter IDs are reusable labels, not book identity.  A stale ``COMPLETED``
+    row under the same ``chNN_chunkNNN`` must never be accepted as current source
+    merely because its ID survived a new split.  This check is the authority for
+    "the task queue still belongs to the bytes under ``input/``".
+    """
+    from src.utils.chunker import SmartChunker
+
+    db_path = Path(workflow_db)
+    in_dir = Path(input_dir)
+    if not db_path.exists():
+        return _result(False, "missing", ["workflow_db_missing"],
+                       actual={"path": str(db_path)})
+    con = None
+    has_source_sha256 = False
+    try:
+        con = sqlite3.connect(str(db_path))
+        con.row_factory = sqlite3.Row
+        columns = {
+            str(column[1]) for column in con.execute(
+                "PRAGMA table_info(chunk_tasks)").fetchall()
+        }
+        has_source_sha256 = "source_sha256" in columns
+        select_columns = "chunk_id, chapter_id, text_content"
+        if has_source_sha256:
+            select_columns += ", source_sha256"
+        rows = con.execute(
+            f"SELECT {select_columns} FROM chunk_tasks"
+        ).fetchall()
+    except sqlite3.Error as exc:
+        return _result(False, "error", [f"workflow_db_unreadable:{exc}"],
+                       actual={"path": str(db_path)})
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except Exception:
+                pass
+
+    chunker = SmartChunker(
+        soft_limit=soft_limit,
+        hard_limit=hard_limit,
+        verbose=False,
+    )
+    rows_by_chapter: Dict[str, Dict[str, Dict[str, str]]] = {}
+    for row in rows:
+        rows_by_chapter.setdefault(str(row["chapter_id"] or ""), {})[
+            str(row["chunk_id"] or "")] = {
+                "text": str(row["text_content"] or ""),
+                "source_sha256": (str(row["source_sha256"] or "")
+                                  if has_source_sha256 else ""),
+            }
+
+    chapter_details: Dict[str, Dict[str, Any]] = {}
+    mismatched: List[Dict[str, Any]] = []
+    missing_chunks: List[str] = []
+    extra_chunks: List[str] = []
+    for path in sorted(in_dir.glob("ch*.md")):
+        cid = path.stem
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            chapter_details[cid] = {"error": f"source_unreadable:{exc}"}
+            mismatched.append({"chapter": cid, "chunk_id": "", "reason": "source_unreadable"})
+            continue
+        chunks = chunker.split_markdown(text)
+        expected = {
+            f"{cid}_chunk{i:03d}": chunk for i, chunk in enumerate(chunks)
+        }
+        actual = rows_by_chapter.get(cid, {})
+        chapter_missing = sorted(set(expected) - set(actual))
+        chapter_extra = sorted(set(actual) - set(expected))
+        chapter_mismatch: List[Dict[str, Any]] = []
+        for chunk_id, expected_text in expected.items():
+            record = actual.get(chunk_id)
+            if record is None:
+                continue
+            got = record["text"]
+            if got != expected_text:
+                item = {
+                    "chapter": cid,
+                    "chunk_id": chunk_id,
+                    "reason": "source_text_changed",
+                    "expected_chars": len(expected_text),
+                    "actual_chars": len(got),
+                    "expected_sha256": sha256_text(expected_text),
+                    "actual_sha256": sha256_text(got),
+                    "expected_preview": expected_text[:120],
+                    "actual_preview": got[:120],
+                }
+                chapter_mismatch.append(item)
+                mismatched.append(item)
+                continue
+            stored_hash = record["source_sha256"]
+            if stored_hash and stored_hash != sha256_text(got):
+                item = {
+                    "chapter": cid,
+                    "chunk_id": chunk_id,
+                    "reason": "source_hash_stale",
+                    "expected_chars": len(expected_text),
+                    "actual_chars": len(got),
+                    "expected_sha256": sha256_text(got),
+                    "actual_sha256": stored_hash,
+                    "expected_preview": expected_text[:120],
+                    "actual_preview": got[:120],
+                }
+                chapter_mismatch.append(item)
+                mismatched.append(item)
+        missing_chunks.extend(chapter_missing)
+        extra_chunks.extend(chapter_extra)
+        chapter_details[cid] = {
+            "expected_chunks": len(expected),
+            "actual_chunks": len(actual),
+            "missing": chapter_missing,
+            "extra": chapter_extra,
+            "mismatch": chapter_mismatch,
+        }
+
+    input_chapters = {p.stem for p in in_dir.glob("ch*.md")}
+    extra_chapters = sorted(set(rows_by_chapter) - input_chapters)
+    reasons: List[str] = []
+    if mismatched:
+        reasons.append("chunk_source_mismatch")
+    if missing_chunks:
+        reasons.append("workflow_chunks_missing")
+    if extra_chunks:
+        reasons.append("workflow_chunks_extra")
+    if extra_chapters:
+        reasons.append("workflow_extra_chapters")
+    if not input_chapters:
+        reasons.append("input_chapters_missing")
+    status = "fresh" if not reasons else "stale"
+    return _result(
+        not reasons,
+        status,
+        reasons,
+        expected={"chapters": sorted(input_chapters)},
+        actual={"chapters": sorted(rows_by_chapter)},
+        details={
+            "chapters": chapter_details,
+            "mismatched_chunks": mismatched,
+            "missing_chunks": missing_chunks,
+            "extra_chunks": extra_chunks,
+            "extra_chapters": extra_chapters,
+            "counts": {
+                "mismatched": len(mismatched),
+                "missing": len(missing_chunks),
+                "extra": len(extra_chunks),
+                "extra_chapters": len(extra_chapters),
+            },
+        },
+    )
+
+
+def decision_source_freshness(
+    decision_db: Path,
+    input_dir: Path,
+) -> Dict[str, Any]:
+    """Verify every Decision DB source key still occurs in the current book.
+
+    Decision rows are global hard facts.  If a row's ``source_key`` occurs
+    nowhere in the current chapter corpus, it is cross-book residue (or a
+    malformed extraction), not a translatable fact for this delivery.
+    """
+    db_path = Path(decision_db)
+    in_dir = Path(input_dir)
+    if not db_path.exists():
+        return _result(False, "missing", ["decision_db_missing"],
+                       actual={"path": str(db_path)})
+    try:
+        corpus = "\n".join(
+            p.read_text(encoding="utf-8")
+            for p in sorted(in_dir.glob("ch*.md"))
+        )
+    except (OSError, UnicodeDecodeError) as exc:
+        return _result(False, "error", [f"input_unreadable:{exc}"])
+    corpus_norm = normalize_source_for_match(corpus)
+    con = None
+    try:
+        con = sqlite3.connect(str(db_path))
+        con.row_factory = sqlite3.Row
+        rows = con.execute(
+            "SELECT id, source_key, translation FROM decision_db ORDER BY id"
+        ).fetchall()
+    except sqlite3.Error as exc:
+        return _result(False, "error", [f"decision_db_unreadable:{exc}"])
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except Exception:
+                pass
+
+    absent: List[Dict[str, Any]] = []
+    for row in rows:
+        key = str(row["source_key"] or "")
+        if not normalize_source_for_match(key):
+            continue
+        if normalize_source_for_match(key) not in corpus_norm:
+            absent.append({
+                "id": int(row["id"]),
+                "source_key": key,
+                "translation": str(row["translation"] or ""),
+            })
+    reasons = ["decision_source_absent"] if absent else []
+    return _result(
+        not absent,
+        "fresh" if not absent else "stale",
+        reasons,
+        actual={"decisions": len(rows), "absent": len(absent)},
+        details={"absent": absent[:50], "absent_count": len(absent)},
+    )
 
 
 def _canonical_note(note: Dict[str, Any]) -> Dict[str, Any]:
@@ -41976,6 +43377,25 @@ def save_profile(profile: Dict[str, Any], path: Path) -> None:
     atomic_write_json(Path(path), profile)
 
 
+def bind_profile_source_inputs(profile: Dict[str, Any], input_dir: Path) -> Dict[str, Any]:
+    """Bind a sampled profile to the current chapter bytes.
+
+    A shallow profile is generated from a subset, but it is applied to every
+    chapter.  The gate therefore needs the hash of the full current input, not
+    only ``samples_used``; otherwise a profile from another book (or an older
+    split) is indistinguishable from a current one.
+    """
+    from src.artifact_freshness import chapter_hash_map
+
+    generation = dict(profile.get("generation") or {})
+    inputs = dict(generation.get("inputs") or {})
+    inputs["chapters"] = chapter_hash_map(Path(input_dir))
+    inputs["profile_version"] = PROFILE_VERSION
+    generation["inputs"] = inputs
+    profile["generation"] = generation
+    return profile
+
+
 def load_profile(path: Path) -> Optional[Dict[str, Any]]:
     """加载剖面文件；不存在/损坏返回 None（调用方安静跳过）。"""
     path = Path(path)
@@ -42139,6 +43559,7 @@ def generate_book_profile(
         }
 
     prof = build_profile(samples, llm_generate=llm_generate)
+    prof = bind_profile_source_inputs(prof, in_dir)
     # LLM 不可用时只回退中性 profile —— 不落盘，避免用空剖面遮蔽后续真实生成
     saved = prof.get("source") != "fallback"
     if saved:
@@ -47690,6 +49111,7 @@ _SRC_SUBMODULES = {
         "get_llm_client", "get_llm_client_for_task", "get_role_model_name", "get_task_extra_body",
         "robust_json_loads", "_build_role_client", "_client_instances",
         "ContentSensitiveError", "UpstreamUnavailableError",
+        "CompletionBudgetExhaustedError", "ReasoningExhaustedError",
         "_is_upstream_unavailable_error", "_is_local_request_config_error",
         "_local_request_config_message",
     ],
@@ -47704,6 +49126,8 @@ _SRC_SUBMODULES = {
         "entity_source_name_in_text",
         # Round 133b: span 版原语 + 共享边界正则（别名吞并抑制）
         "entity_source_name_spans", "_entity_boundary_pattern",
+        # Round 166: EPUB soft-hyphen marker normalization (Feyd-?Rautha).
+        "strip_dehyphen_marks", "_DEHYPHEN_MARK_RE",
     ],
 
     "src.utils.chunker": ["SmartChunker"],
@@ -47727,6 +49151,7 @@ _SRC_SUBMODULES = {
         "decision_alias_conflicts_with_owner", "decision_alias_belongs_to_owner",
         "canonical_identity_tokens", "canonical_names_related",
         "canonical_variant_forms_related", "is_cross_person_canonical_variant",
+        "canonical_tokens", "_NAME_SEP_CHARS",
         "filter_entity_variant_names",
         "_variant_filter_context", "_alias_norm", "ensure_entity_alias_columns",
         "_entity_type_is_person_like", "_canonical_name_index",
@@ -47853,7 +49278,8 @@ _SRC_SUBMODULES = {
         "profile_notes_hash", "profile_fingerprint", "registry_rows",
         "rows_fingerprint", "decision_db_fingerprint",
         "profile_source_freshness", "graph_freshness", "eval_freshness",
-        "load_story_graph_checked",
+        "load_story_graph_checked", "workflow_source_freshness",
+        "decision_source_freshness",
     ],
     "src.story_graph_query": [
         "QUERY_VERSION", "DEFAULT_TOP_K", "DEFAULT_MAX_HOPS",
@@ -47872,6 +49298,7 @@ _SRC_SUBMODULES = {
         "load_pending_context", "classify_pending_row",
         "classify_pending_snapshot", "pending_report_markdown",
         "audit_pending_backtracks", "apply_pending_backtrack_reconcile",
+        "_source_phrase_spans", "_delete_pending_row_if_unchanged",
     ],
     "src.name_only_fastpath": [
         "audit_name_only_fastpath", "apply_name_only_fastpath",
@@ -47929,10 +49356,11 @@ _SRC_SUBMODULES = {
         "build_deep_merge_prompt", "parse_deep_merge_response",
         "build_chapter_digests", "derive_profile_digests",
         "build_deep_profile", "profile_to_style_guide", "save_profile",
-        "load_profile", "profile_is_deep", "summary_line", "generate_book_profile",
+        "bind_profile_source_inputs", "load_profile", "profile_is_deep",
+        "summary_line", "generate_book_profile",
     ],
     "src.recalibrate": [
-        "run_recalibrate_critic",
+        "run_recalibrate_critic", "critic_evidence_state",
     ],
     "src.proofread": [
         "SCHEMA_VERSION", "REPORT_NAME", "proofread_book",

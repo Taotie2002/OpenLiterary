@@ -43,8 +43,9 @@ _META_TOKENS = ["保留与加注策略", "保留并加注", "策略池", "RETAIN
 _FRONTMATTER_LINE_RE = re.compile(
     r'^\s*#?\s*(?:The Project Gutenberg eBook\b.*|THE MILLENNIUM FULCRUM EDITION\b.*'
     r'|古腾堡计划.*|千[禧年]*年支点版.*|目录|Contents)\s*$')
-_CHAPTER_HEAD_RE = re.compile(r'^\s*#?\s*第[一二三四五六七八九十百千零〇\d]+\s*[章.。．]')
-# 部/卷/篇/节标题只在带 `#` 时剥离：避免误删正文里的“第一部 山间小屋”这类普通行。
+_CHAPTER_HEAD_RE = re.compile(r'^\s*#{0,6}\s*第[一二三四五六七八九十百千零〇\d]+\s*[章.。．]')
+# 部/卷/篇/节标题只在带 `#` 时全局剥离：避免误删正文里的“第一部 山间小屋”
+# 这类普通行。裸行只在 chunk 0 的前导标题块内、且整行仅为编号标题时才剥离。
 _PART_HEAD_RE = re.compile(r'^\s*#\s*第[一二三四五六七八九十百千零〇\d]+\s*[部卷篇节]')
 
 # merged 章节标题制式：第N章 / 第N部 / 第N卷 / 第N篇 / 第N节，标题文字可省略。
@@ -650,17 +651,46 @@ def lint_book(project_root=None, output_dir=None, merged_path=None) -> dict:
     return result
 
 
+_LEADING_TITLE_SEP_RE = re.compile(
+    r'^\s*(?:(?:=\s*){3,}|(?:\*\s*){3,}|-{3,})\s*$')
+
+
 def postprocess_chunk_text(text: str, chapter_id: str, chunk_idx: int) -> str:
-    """merge 前处理：剥离页眉/版本行残留 + chunk 内嵌章节标题行。"""
+    """merge 前处理：剥离页眉/版本行残留 + chunk 内嵌章节标题行。
+
+    EPUB part-opening pages often repeat the part title twice (heading image
+    alt text plus the visible title) and add a decorative ``= = = =`` rule.
+    The merge layer already writes one canonical H1 via ``chapter_heading``;
+    keeping the rest produces a visible duplicate heading block.  A short
+    leading line is therefore retained once and dropped on repetition.  The
+    block closes at the first real body line, so ordinary prose is untouched.
+    """
+    try:
+        chunk_idx = int(chunk_idx)
+    except (TypeError, ValueError):
+        chunk_idx = 0
     out = []
-    leading_heading_block = True
+    # Only chunk 0 can carry the duplicated chapter/part title block.  Later
+    # chunks may legitimately *start* with a section heading (``## 帝国术语``
+    # or a glossary ``### 人物``); stripping those silently deleted appendix
+    # headings from the merged book (Round 166 regression caught by comparing
+    # H2/H3 counts before and after merge).
+    leading_heading_block = (chunk_idx == 0)
     leading_titles = set()
+    leading_short: list = []
     for line in text.split('\n'):
         s = line.strip()
         if _FRONTMATTER_LINE_RE.match(s):
             continue
-        if _CHAPTER_HEAD_RE.match(s) or _PART_HEAD_RE.match(s):
+        if _CHAPTER_HEAD_RE.match(s):
             continue
+        if _PART_HEAD_RE.match(s) and leading_heading_block:
+            # 部/卷/篇/节标题：首次出现保留一次，重复块才剥离。EPUB 开篇页
+            # 常把同一部标题重复成“# 第一卷 / 第一卷”；如果无条件按
+            # _PART_HEAD_RE 剥离，会把正文里的“第一部 山间小屋”也误删。
+            candidate = s.lstrip('#').strip()
+            if candidate in leading_titles or candidate in leading_short:
+                continue
         # chunk 0 常带译者自行补的部/卷副标题（如 "# 沙丘"）。merge 层
         # 已用 chapter_heading() 生成唯一规范 H1；正文开始前的自由 H1
         # 一律剥离，避免成书出现第二个无编号章节标题。正文开始后的行
@@ -669,18 +699,40 @@ def postprocess_chunk_text(text: str, chapter_id: str, chunk_idx: int) -> str:
             if not s:
                 out.append(line)
                 continue
-            if s.startswith('# '):
-                leading_titles.add(s[2:].strip())
+            if s.startswith('#'):
+                m = re.match(r'^(#{1,6})\s+(.+?)\s*$', s)
+                if m:
+                    level = len(m.group(1))
+                    title = m.group(2).strip()
+                    if level == 1 or title in leading_titles:
+                        leading_titles.add(title)
+                        continue
+                # A real H2/H3 section heading is content, not a title block.
+                leading_heading_block = False
+                out.append(line)
                 continue
-            # 首个 H1 常被译者复制成无 # 的标题行或 H2；同一标题在
-            # 正文开始前只保留 merge 层生成的那一个 H1。
+            if _LEADING_TITLE_SEP_RE.match(s):
+                continue
+            # A bare numbered part heading ("第一卷") is only safe to drop
+            # inside chunk 0's title block.  Headings with title text
+            # ("第一部 山间小屋") are retained once as ``leading_short``;
+            # ordinary body lines are preserved.
+            if re.match(
+                    r'^第[一二三四五六七八九十百千零〇\d]+\s*[章部卷篇节]\s*$',
+                    s):
+                continue
             m = re.match(r'^##\s+(.+?)\s*$', s)
             candidate = m.group(1).strip() if m else s
-            if candidate in leading_titles:
+            if candidate in leading_titles or candidate in leading_short:
+                continue
+            if (len(candidate) <= 30
+                    and not re.search(r'[。！？；：，,.!?;:]', candidate)):
+                leading_short.append(candidate)
+                out.append(line)
                 continue
             leading_heading_block = False
         out.append(line)
-    return '\n'.join(out)
+    return re.sub(r'\n{3,}', '\n\n', '\n'.join(out)).lstrip('\n')
 
 
 def chapter_heading(project_root, chapter_id: str, style: str = None) -> str:
@@ -717,7 +769,7 @@ def chapter_heading(project_root, chapter_id: str, style: str = None) -> str:
             text = ""
         for line in text.split('\n')[:20]:
             m = re.match(
-                r'^#?\s*(第[一二三四五六七八九十百千零〇\d]+\s*'
+                r'^#{0,6}\s*(第[一二三四五六七八九十百千零〇\d]+\s*'
                 r'[章部卷篇节](?:\s+[^\n]{1,50})?)\s*$',
                 line.strip())
             if m and len(m.group(1)) <= 60:

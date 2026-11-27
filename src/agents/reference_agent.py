@@ -10,17 +10,24 @@ ReferenceAgent — 典故考据 + 实体识别 Agent
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 import sys
-from typing import Any, Dict, List, Optional
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 
 from src.config import config as _config
 from src.utils.llm_adapter import (
+    CompletionBudgetExhaustedError,
+    ReasoningExhaustedError,
     get_llm_client_for_task,
     get_role_model_name,
     robust_json_loads,
 )
+from src.usage_ledger import usage_scope
 from src.core.decision_engine import (
     DecisionEngine,
     DecisionLevel,
@@ -31,6 +38,7 @@ from src.core.decision_engine import (
     decision_alias_conflicts_with_owner,
     load_decision_alias_targets,
 )
+from src.core.scheduler import TaskScheduler
 
 
 def _levenshtein_distance(s1: str, s2: str) -> int:
@@ -52,11 +60,21 @@ def _levenshtein_distance(s1: str, s2: str) -> int:
 
 
 class ReferenceAgent:
-    def __init__(self, decision_engine: DecisionEngine, chapter_id: str = None):
+    ARTIFACT_SCHEMA_VERSION = 1
+    CONFIRM_SUMMARY_NAME = "reference_confirmation_status.json"
+
+    def __init__(self, decision_engine: DecisionEngine, chapter_id: str = None,
+                 artifact_root: Optional[Path] = None):
         self.llm = get_llm_client_for_task("reference_extraction")
         self.role = _config.get_task_role("reference_extraction")
         self.db = decision_engine
         self.chapter_id = chapter_id
+        self.artifact_root = Path(artifact_root) if artifact_root else None
+        # Per-process circuit breaker: sparse one-off reasoning overruns should
+        # only pay the downgrade tax once; a systemic provider phase must not
+        # burn 30k tokens on every chunk before falling back to no-thinking.
+        self._confirm_reasoning_failures = 0
+        self._confirm_force_no_thinking = False
         # 获取 scheduler 用于全库扫描
         self._scheduler = decision_engine._scheduler_factory() if decision_engine._scheduler_factory else None
 
@@ -102,6 +120,201 @@ class ReferenceAgent:
         except Exception as e:
             print(f"⚠️ [ReferenceAgent] 扫描受影响 chunk 失败: {e}")
             return []
+
+    # ── Reference artifacts / bounded confirmation recovery ─────────────
+
+    @staticmethod
+    def _now_iso() -> str:
+        return datetime.now().isoformat(timespec="seconds")
+
+    @staticmethod
+    def _sha256_text(text: str) -> str:
+        return hashlib.sha256(str(text or "").encode("utf-8")).hexdigest()
+
+    def _project_root(self) -> Path:
+        artifact_root = getattr(self, "artifact_root", None)
+        if artifact_root is not None:
+            return Path(artifact_root).resolve().parent
+        here = Path(__file__).resolve()
+        for parent in here.parents:
+            if (parent / "config.yaml").exists():
+                return parent
+        # src/agents/reference_agent.py -> project root; src/translator_agent.py
+        # -> project root.  The fallback is only for unusual embedded layouts.
+        return here.parent.parent.parent if here.parent.name == "agents" else here.parent.parent
+
+    def _artifact_output_root(self) -> Path:
+        artifact_root = getattr(self, "artifact_root", None)
+        if artifact_root is not None:
+            return Path(artifact_root)
+        return self._project_root() / "output"
+
+    def _artifact_enabled(self) -> bool:
+        # Tests must opt in with an explicit artifact_root; production and the
+        # real pipeline always write the audit trail.
+        if getattr(self, "artifact_root", None) is not None:
+            return True
+        return not bool(os.environ.get("PYTEST_CURRENT_TEST"))
+
+    def _artifact_paths(self, chunk_id: str) -> Tuple[Path, Path, Path]:
+        chapter = str(self.chapter_id or chunk_id.split("_chunk", 1)[0])
+        out_dir = self._artifact_output_root() / chapter
+        recall = out_dir / f"{chunk_id}_reference_recall.json"
+        confirm = out_dir / f"{chunk_id}_reference_confirm.json"
+        return out_dir, recall, confirm
+
+    def _atomic_json(self, path: Path, payload: Any) -> bool:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(path.suffix + ".tmp")
+            text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+            with open(tmp, "w", encoding="utf-8") as handle:
+                handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, path)
+            return True
+        except Exception as exc:
+            print(f"⚠️ [Reference Agent] 制品写入失败 {path}: {exc}", file=sys.stderr)
+            return False
+
+    @staticmethod
+    def _read_json(path: Path) -> Dict[str, Any]:
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _persist_recall_artifact(
+        self,
+        chunk_id: str,
+        source_text: str,
+        data: Dict[str, Any],
+        *,
+        model_name: str,
+        params: Dict[str, Any],
+    ) -> Optional[Path]:
+        if not self._artifact_enabled():
+            return None
+        _out_dir, recall_path, _confirm_path = self._artifact_paths(chunk_id)
+        payload = {
+            "schema_version": self.ARTIFACT_SCHEMA_VERSION,
+            "chunk_id": chunk_id,
+            "chapter_id": str(self.chapter_id or chunk_id.split("_chunk", 1)[0]),
+            "status": "recall_ready",
+            "created_at": self._now_iso(),
+            "source_sha256": self._sha256_text(source_text),
+            "source_chars": len(source_text or ""),
+            "source_text": source_text,
+            "generation": {
+                "model": model_name,
+                "effort": params.get("effort"),
+                "max_tokens": params.get("max_tokens"),
+                "temperature": params.get("temperature"),
+                "finish_reason": getattr(self.llm, "last_finish_reason", ""),
+                "reasoning_chars": getattr(self.llm, "last_reasoning_chars", 0),
+                "content_chars": getattr(self.llm, "last_content_chars", 0),
+            },
+            "data": data,
+        }
+        return recall_path if self._atomic_json(recall_path, payload) else None
+
+    def _update_confirm_summary(self, chunk_id: str, status: str,
+                                attempts: List[Dict[str, Any]],
+                                model_name: str,
+                                recall_path: Optional[Path],
+                                confirm_path: Optional[Path]) -> None:
+        summary_path = self._artifact_output_root() / self.CONFIRM_SUMMARY_NAME
+        summary = self._read_json(summary_path)
+        if summary.get("schema_version") != self.ARTIFACT_SCHEMA_VERSION:
+            summary = {
+                "schema_version": self.ARTIFACT_SCHEMA_VERSION,
+                "generated_at": self._now_iso(),
+                "chunks": {},
+            }
+        chunks = summary.setdefault("chunks", {})
+        chunks[str(chunk_id)] = {
+            "chapter_id": str(self.chapter_id or chunk_id.split("_chunk", 1)[0]),
+            "status": status,
+            "model": model_name,
+            "attempts": attempts,
+            "updated_at": self._now_iso(),
+            "recall_path": str(recall_path) if recall_path else "",
+            "confirm_path": str(confirm_path) if confirm_path else "",
+        }
+        summary["generated_at"] = self._now_iso()
+        self._atomic_json(summary_path, summary)
+
+    def _persist_confirm_artifact(
+        self,
+        chunk_id: str,
+        source_text: str,
+        recall_data: Dict[str, Any],
+        *,
+        status: str,
+        attempts: List[Dict[str, Any]],
+        data: Optional[Dict[str, Any]],
+        model_name: str,
+    ) -> None:
+        if not self._artifact_enabled():
+            return
+        _out_dir, recall_path, confirm_path = self._artifact_paths(chunk_id)
+        payload = {
+            "schema_version": self.ARTIFACT_SCHEMA_VERSION,
+            "chunk_id": chunk_id,
+            "chapter_id": str(self.chapter_id or chunk_id.split("_chunk", 1)[0]),
+            "status": status,
+            "created_at": self._now_iso(),
+            "source_sha256": self._sha256_text(source_text),
+            "source_chars": len(source_text or ""),
+            "model": model_name,
+            "attempts": attempts,
+            "recall_sha256": self._sha256_text(
+                json.dumps(recall_data, ensure_ascii=False, sort_keys=True)
+            ),
+            "data": data if data is not None else recall_data,
+        }
+        self._atomic_json(confirm_path, payload)
+        self._update_confirm_summary(chunk_id, status, attempts, model_name,
+                                     recall_path, confirm_path)
+
+    @staticmethod
+    def _exception_attempt(exc: BaseException, *, model_name: str,
+                           effort: Optional[str], max_tokens: Any) -> Dict[str, Any]:
+        if isinstance(exc, CompletionBudgetExhaustedError):
+            row = exc.diagnostics()
+        else:
+            row = {
+                "error_class": type(exc).__name__,
+                "message": str(exc)[:500],
+            }
+        row.update({"model": model_name, "effort": effort,
+                    "max_tokens": max_tokens, "status": "failed"})
+        return row
+
+    @staticmethod
+    def _provider_effort_levels(model_name: str, api_base: str = "") -> Tuple[str, ...]:
+        """Return legal effort levels without importing config internals.
+
+        Kept in the class (rather than a module-level helper) so the generated
+        monolith gets the same behaviour from the ReferenceAgent extraction.
+        """
+        try:
+            from src.config import EFFORT_LEVELS_BY_PROVIDER, effort_provider_of
+            provider = effort_provider_of(model_name, api_base)
+            return tuple(EFFORT_LEVELS_BY_PROVIDER.get(provider, ()) or ())
+        except Exception:
+            target = f"{model_name or ''} {api_base or ''}".lower()
+            table = {
+                "minimax": ("low", "medium", "high", "xhigh", "max"),
+                "deepseek": ("none", "low", "high", "xhigh", "max"),
+                "qwen": ("none", "low", "medium", "xhigh"),
+            }
+            for provider, levels in table.items():
+                if provider in target:
+                    return tuple(levels)
+            return ()
 
     def _build_prompt(self, text_chunk: str) -> str:
         genre = (_config.style_guide or {}).get("genre") or "文学小说"
@@ -193,7 +406,8 @@ Schema 如下：
         return result if result else {"references": []}
 
     def _run_confirm_stage(
-        self, chunk_id: str, text_chunk: str, recall_data: Dict[str, Any]
+        self, chunk_id: str, text_chunk: str, recall_data: Dict[str, Any],
+        *, persist: bool = True,
     ) -> Optional[Dict[str, Any]]:
         """Round 118 P1-3: 第二阶段确认（MiniMax 复核 DeepSeek 高召回初筛）.
 
@@ -203,20 +417,45 @@ Schema 如下：
             统一实体 canonical/策略，输出定稿 JSON。
 
         任何失败（配置缺失/网络/JSON 损坏）都返回 None，调用方回退召回结果，
-        绝不因确认阶段把已有召回丢掉。
+        绝不因确认阶段把已有召回丢掉。失败不再静默：状态与每次 attempt 的
+        finish_reason / reasoning 长度写入 confirm 制品，供 reference-repair
+        只补确认、不重跑高召回。
+
+        Round 165: reasoning 耗尽完成预算时，同模型、同 prompt、同 max_tokens
+        定向降一档 effort（默认 none）重试一次。不改 max_tokens：该字段包含
+        reasoning + 正文，盲目放大只会把 300s 网关超时风险一起放大。
         """
         cfg = _config.pipeline.get("reference_two_stage", {}) or {}
         if not cfg.get("enabled", True):
+            if persist:
+                self._persist_confirm_artifact(
+                    chunk_id, text_chunk, recall_data,
+                    status="disabled_fallback_recall", attempts=[],
+                    data=recall_data, model_name="disabled",
+                )
             return None
         try:
             role = _config.get_task_role("reference_confirmation")
             confirm_llm = get_llm_client_for_task("reference_confirmation")
             model_key, params = _config.resolve_task_model("reference_confirmation")
         except Exception as e:
+            attempts = [self._exception_attempt(
+                e, model_name="", effort=None, max_tokens=None)]
+            if persist:
+                self._persist_confirm_artifact(
+                    chunk_id, text_chunk, recall_data,
+                    status="failed_fallback_recall", attempts=attempts,
+                    data=recall_data, model_name="",
+                )
             print(f"⚠️ [Reference Agent] 两阶段确认不可用（保留召回结果）: {e}", file=sys.stderr)
             return None
-        model_name = get_role_model_name(role) or model_key
-        max_chars = int(cfg.get("max_recall_chars", 12000))
+        role_cfg = _config.get_role_config(role) or {}
+        model_name = (get_role_model_name(role) or role_cfg.get("model_name")
+                      or model_key)
+        try:
+            max_chars = int(cfg.get("max_recall_chars", 12000))
+        except (TypeError, ValueError):
+            max_chars = 12000
         recall_json = json.dumps(recall_data, ensure_ascii=False, indent=2)[:max_chars]
         prompt = f"""你是资深文学考据复核员（第二意见）。另一位考据员已对片段做「高召回」初筛，你的任务是复核并定稿。
 
@@ -237,34 +476,557 @@ Schema 如下：
 【输出格式】
 输出与初筛完全相同的纯 JSON（references / entities 两个数组），不要输出 JSON 以外的任何字符。
 """
+        max_tokens = params.get("max_tokens")
+        initial_effort = params.get("effort")
+        recovery_cfg = cfg.get("reasoning_recovery", {}) or {}
+        downgrade_effort = str(recovery_cfg.get("downgrade_effort", "none") or "").strip().lower()
+        levels = self._provider_effort_levels(
+            str(role_cfg.get("model_name") or model_name),
+            str(role_cfg.get("api_base") or ""),
+        )
+        can_downgrade = bool(
+            recovery_cfg.get("enabled", True)
+            and downgrade_effort
+            and downgrade_effort != initial_effort
+            and levels
+            and downgrade_effort in levels
+        )
         try:
-            raw = confirm_llm.generate(
-                prompt=prompt,
-                model_name=model_name,
-                **params,
+            breaker_threshold = max(1, int(recovery_cfg.get("circuit_breaker_failures", 2)))
+        except (TypeError, ValueError):
+            breaker_threshold = 2
+        force_no_thinking = bool(
+            can_downgrade and getattr(self, "_confirm_force_no_thinking", False)
+        )
+        if force_no_thinking:
+            attempts_spec: List[Tuple[Optional[str], str]] = [
+                (downgrade_effort, "circuit_breaker")]
+        else:
+            attempts_spec = [(initial_effort, "initial")]
+            if can_downgrade:
+                attempts_spec.append((downgrade_effort, "effort_downgrade"))
+
+        attempts: List[Dict[str, Any]] = []
+        last_exc: Optional[BaseException] = None
+        for index, (attempt_effort, reason) in enumerate(attempts_spec):
+            call_params = dict(params)
+            if attempt_effort is None:
+                call_params.pop("effort", None)
+            else:
+                call_params["effort"] = attempt_effort
+            try:
+                with usage_scope(
+                    chapter_id=str(getattr(self, "chapter_id", None)
+                                   or chunk_id.split("_chunk", 1)[0]),
+                    chunk_id=chunk_id,
+                    stage="REFERENCE_CONFIRMATION",
+                    task_type="reference_confirmation",
+                    role=role,
+                ):
+                    raw = confirm_llm.generate(
+                        prompt=prompt,
+                        model_name=model_name,
+                        **call_params,
+                    )
+                data = robust_json_loads(raw)
+                if not isinstance(data, dict) or not data:
+                    raise ValueError("confirm JSON invalid/empty")
+                if "references" not in data and "entities" not in data:
+                    raise ValueError("confirm JSON missing references/entities")
+                refs = data.get("references")
+                ents = data.get("entities")
+                normalized = {
+                    "references": refs if isinstance(refs, list) else [],
+                    "entities": ents if isinstance(ents, list) else [],
+                }
+                attempts.append({
+                    "attempt": index + 1,
+                    "reason": reason,
+                    "status": "ok",
+                    "model": model_name,
+                    "effort": attempt_effort,
+                    "max_tokens": max_tokens,
+                    "finish_reason": getattr(confirm_llm, "last_finish_reason", ""),
+                    "reasoning_chars": getattr(confirm_llm, "last_reasoning_chars", 0),
+                    "content_chars": getattr(confirm_llm, "last_content_chars", 0),
+                })
+                if attempt_effort == initial_effort and not force_no_thinking:
+                    self._confirm_reasoning_failures = 0
+                status = ("confirmed_no_thinking"
+                          if index > 0 or force_no_thinking else "confirmed")
+                result = dict(normalized)
+                result.update({
+                    "status": status,
+                    "attempts": attempts,
+                    "model": model_name,
+                    "effort": attempt_effort,
+                })
+                if persist:
+                    self._persist_confirm_artifact(
+                        chunk_id, text_chunk, recall_data,
+                        status=status, attempts=attempts, data=normalized,
+                        model_name=model_name,
+                    )
+                if index > 0:
+                    print(
+                        f"🛬 [Reference Agent] {chunk_id} 确认阶段推理耗尽 → "
+                        f"effort={initial_effort or 'default'} → {attempt_effort}，已成功",
+                        file=sys.stderr,
+                    )
+                return result
+            except CompletionBudgetExhaustedError as exc:
+                last_exc = exc
+                self._confirm_reasoning_failures = int(
+                    getattr(self, "_confirm_reasoning_failures", 0) or 0) + 1
+                if (can_downgrade
+                        and self._confirm_reasoning_failures >= breaker_threshold
+                        and not getattr(self, "_confirm_force_no_thinking", False)):
+                    self._confirm_force_no_thinking = True
+                    print(
+                        f"⚡ [Reference Agent] 确认阶段连续 {self._confirm_reasoning_failures} 次"
+                        f"推理耗尽 → 本进程后续直接使用 effort={downgrade_effort}",
+                        file=sys.stderr,
+                    )
+                attempts.append(self._exception_attempt(
+                    exc, model_name=model_name, effort=attempt_effort,
+                    max_tokens=max_tokens,
+                ))
+                if index == 0 and can_downgrade:
+                    print(
+                        f"🛬 [Reference Agent] {chunk_id} 确认阶段推理耗尽 "
+                        f"(reasoning={exc.reasoning_chars} chars, finish={exc.finish_reason or '?'}) "
+                        f"→ 同模型低档重试 effort={downgrade_effort}",
+                        file=sys.stderr,
+                    )
+                    continue
+                break
+            except Exception as exc:
+                last_exc = exc
+                attempts.append(self._exception_attempt(
+                    exc, model_name=model_name, effort=attempt_effort,
+                    max_tokens=max_tokens,
+                ))
+                break
+
+        if persist:
+            self._persist_confirm_artifact(
+                chunk_id, text_chunk, recall_data,
+                status="failed_fallback_recall", attempts=attempts,
+                data=recall_data, model_name=model_name,
             )
-        except Exception as e:
+        if last_exc is not None:
             print(
                 f"⚠️ [Reference Agent] 两阶段确认调用失败（保留召回结果）: "
-                f"{type(e).__name__}: {e}",
+                f"{type(last_exc).__name__}: {last_exc}",
                 file=sys.stderr,
             )
-            return None
-        data = robust_json_loads(raw)
-        # robust_json_loads 对垃圾输入可能返回 {}；确认结果必须至少含
-        # references/entities 之一，否则视为解析失败回退召回。
-        if not isinstance(data, dict) or not data:
-            print("⚠️ [Reference Agent] 两阶段确认 JSON 解析失败（保留召回结果）", file=sys.stderr)
-            return None
-        if "references" not in data and "entities" not in data:
-            print("⚠️ [Reference Agent] 两阶段确认 JSON 解析失败（保留召回结果）", file=sys.stderr)
-            return None
-        refs = data.get("references")
-        ents = data.get("entities")
+        return None
+
+    def _decision_translation(self, source: str) -> Tuple[Optional[str], bool]:
+        try:
+            row = self.db.conn.execute(
+                "SELECT translation, COALESCE(locked, 0) FROM decision_db "
+                "WHERE source_key = ?",
+                (str(source),),
+            ).fetchone()
+        except Exception:
+            return None, False
+        if not row:
+            return None, False
+        return str(row[0] or ""), bool(int(row[1] or 0))
+
+    def _apply_reference_entries(
+        self,
+        chunk_id: str,
+        text_chunk: str,
+        references: List[Dict[str, Any]],
+        entities: List[Dict[str, Any]],
+        affected_chunks: Optional[List[str]] = None,
+        *,
+        allow_revision: bool = False,
+        include_current: bool = False,
+    ) -> Dict[str, Any]:
+        """Apply already-validated reference data to Decision DB + registry.
+
+        Normal extraction keeps Round 158's conservative rule: a chunk-local
+        proposal cannot silently rewrite an established authority.  The
+        explicit ``reference-repair`` command sets ``allow_revision=True`` and
+        records the affected chunks; it is still subject to Decision locks.
+        """
+        changed_sources: List[str] = []
+        locked_sources: List[str] = []
+        dropped_sources: List[str] = []
+        for ref in references or []:
+            if not isinstance(ref, dict):
+                continue
+            source = ref.get("source_text")
+            translation = ref.get("translated_term")
+            strategy = ref.get("strategy")
+            if not source or not translation:
+                continue
+            source_s = str(source)
+            translation_s = str(translation)
+            if not alias_attested_in_text(source_s, text_chunk):
+                dropped_sources.append(source_s)
+                print(
+                    f"  ℹ️ [Reference Agent] 丢弃无原文出处的考据: "
+                    f"{source_s[:80]}",
+                    file=sys.stderr,
+                )
+                continue
+            old_translation, _locked = self._decision_translation(source_s)
+            all_affected = self._find_chunks_containing(source_s)
+            if affected_chunks:
+                all_affected = list(set(all_affected) | set(affected_chunks))
+            if include_current:
+                all_affected.append(chunk_id)
+            else:
+                # Current chunk is still in EXTRACTING_TERMS and will consume
+                # this Decision later in the same run; never queue it here.
+                all_affected = [cid for cid in all_affected
+                                if str(cid) != str(chunk_id)]
+            all_affected = list(dict.fromkeys(str(cid) for cid in all_affected if cid))
+            reason = (
+                f"【来源】{ref.get('allusion_target')} | 【策略】{strategy} | "
+                f"【依据】{ref.get('reason')}"
+            )
+            accepted = self.db.add_decision(
+                level=self._reference_decision_level(ref),
+                source=source_s,
+                translation=translation_s,
+                reason=reason,
+                affected_chunks=all_affected,
+                allow_revision=allow_revision,
+            )
+            if old_translation is not None and old_translation != translation_s:
+                if accepted:
+                    changed_sources.append(source_s)
+                else:
+                    locked_sources.append(source_s)
+            elif old_translation is None and accepted:
+                changed_sources.append(source_s)
+        if entities:
+            self._register_entities(chunk_id, entities, text_chunk)
         return {
-            "references": refs if isinstance(refs, list) else [],
-            "entities": ents if isinstance(ents, list) else [],
+            "changed_sources": changed_sources,
+            "locked_sources": locked_sources,
+            "dropped_sources": dropped_sources,
         }
+
+    def _entity_source_map(self) -> Dict[str, List[str]]:
+        try:
+            rows = self.db.conn.execute(
+                "SELECT canonical_name, source_names FROM entity_registry"
+            ).fetchall()
+        except Exception:
+            return {}
+        out: Dict[str, List[str]] = {}
+        for canonical, raw in rows:
+            try:
+                names = json.loads(raw or "[]")
+            except Exception:
+                names = []
+            out[str(canonical)] = [str(x) for x in names if isinstance(x, str)]
+        return out
+
+    def _preview_reference_changes(
+        self, text_chunk: str, references: List[Dict[str, Any]],
+    ) -> Tuple[List[Dict[str, Any]], List[str]]:
+        changes: List[Dict[str, Any]] = []
+        dropped: List[str] = []
+        for ref in references or []:
+            if not isinstance(ref, dict):
+                continue
+            source = str(ref.get("source_text") or "")
+            translation = str(ref.get("translated_term") or "")
+            if not source or not translation:
+                continue
+            if not alias_attested_in_text(source, text_chunk):
+                dropped.append(source)
+                continue
+            old, locked = self._decision_translation(source)
+            if old != translation:
+                changes.append({
+                    "source": source,
+                    "old": old,
+                    "new": translation,
+                    "locked": locked,
+                })
+        return changes, dropped
+
+    @staticmethod
+    def _entity_change_sources(entities: List[Dict[str, Any]],
+                               before: Dict[str, List[str]]) -> List[str]:
+        changed: List[str] = []
+        for entity in entities or []:
+            if not isinstance(entity, dict):
+                continue
+            canonical = str(entity.get("canonical_name") or "").strip()
+            names = entity.get("source_names") or []
+            if isinstance(names, str):
+                names = [names]
+            if not canonical or not names:
+                continue
+            current = set(before.get(canonical) or [])
+            if canonical not in before or any(str(name) not in current for name in names):
+                changed.extend(str(name) for name in names if name)
+        return list(dict.fromkeys(changed))
+
+    @classmethod
+    def run_repair(
+        cls,
+        *,
+        root: Optional[Path] = None,
+        chapter_id: Optional[str] = None,
+        chunks: Any = None,
+        apply: bool = False,
+        force: bool = False,
+    ) -> Dict[str, Any]:
+        """Re-run only the confirmation stage from persisted high-recall data.
+
+        Default is a read-only preview (still calls the confirmation model).
+        ``apply=True`` writes Decision DB / entity registry and converts only
+        chunks affected by real changes to DIRTY.  It never re-runs extraction.
+        """
+        project_root = Path(root) if root else None
+        if project_root is None:
+            here = Path(__file__).resolve()
+            for parent in here.parents:
+                if (parent / "config.yaml").exists():
+                    project_root = parent
+                    break
+            if project_root is None:
+                project_root = here.parent.parent
+        output_root = project_root / "output"
+        report: Dict[str, Any] = {
+            "schema_version": cls.ARTIFACT_SCHEMA_VERSION,
+            "generated_at": cls._now_iso(),
+            "mode": "apply" if apply else "dry-run",
+            "chapter_id": chapter_id or "",
+            "chunks": [],
+            "ok": True,
+            "errors": [],
+            "counts": {
+                "selected": 0, "confirmed": 0, "failed": 0,
+                "skipped": 0, "would_apply": 0, "applied": 0,
+                "no_change": 0, "dirty": 0,
+            },
+        }
+        selected_chunks = set()
+        if isinstance(chunks, str):
+            selected_chunks = {x.strip() for x in chunks.split(",") if x.strip()}
+        elif chunks:
+            selected_chunks = {str(x).strip() for x in chunks if str(x).strip()}
+
+        recall_paths = sorted(output_root.glob("ch*/*_reference_recall.json"))
+        if not recall_paths:
+            report["errors"].append("no_reference_recall_artifacts")
+            report["ok"] = False
+            cls._write_repair_reports(output_root, report)
+            return report
+
+        db_path = project_root / "db" / "decision_db.sqlite"
+        if not db_path.exists():
+            report["errors"].append(f"decision_db_missing:{db_path}")
+            report["ok"] = False
+            cls._write_repair_reports(output_root, report)
+            return report
+        workflow_path = project_root / "db" / "workflow.db"
+        scheduler = TaskScheduler(db_path=str(workflow_path)) if workflow_path.exists() else None
+        engine = DecisionEngine(
+            db_path=str(db_path),
+            scheduler_factory=(lambda: scheduler) if scheduler is not None else None,
+        )
+        agent = cls(engine, chapter_id=chapter_id or "repair", artifact_root=output_root)
+        agent._scheduler = scheduler
+
+        for recall_path in recall_paths:
+            chunk_id = recall_path.name.replace("_reference_recall.json", "")
+            artifact = cls._read_json(recall_path)
+            cid_chapter = str(artifact.get("chapter_id") or recall_path.parent.name)
+            if chapter_id and cid_chapter != chapter_id:
+                continue
+            if selected_chunks and chunk_id not in selected_chunks:
+                continue
+            report["counts"]["selected"] += 1
+            confirm_path = recall_path.parent / f"{chunk_id}_reference_confirm.json"
+            confirm_artifact = cls._read_json(confirm_path)
+            previous_status = str(
+                confirm_artifact.get("status")
+                or (cls._read_json(output_root / cls.CONFIRM_SUMMARY_NAME).get("chunks", {})
+                    .get(chunk_id, {}).get("status"))
+                or "missing"
+            )
+            if not force and previous_status in {
+                    "confirmed", "confirmed_no_thinking", "disabled_fallback_recall"}:
+                report["counts"]["skipped"] += 1
+                report["chunks"].append({
+                    "chunk_id": chunk_id, "chapter_id": cid_chapter,
+                    "status": "skipped_previous_status",
+                    "previous_status": previous_status,
+                })
+                continue
+
+            task = scheduler.get_task(chunk_id) if scheduler is not None else None
+            source_text = str(artifact.get("source_text") or "")
+            if not source_text and task:
+                source_text = str(task.get("text_content") or "")
+            if not source_text:
+                report["counts"]["failed"] += 1
+                report["chunks"].append({
+                    "chunk_id": chunk_id, "chapter_id": cid_chapter,
+                    "status": "failed_missing_source",
+                    "previous_status": previous_status,
+                })
+                continue
+            source_sha256 = cls._sha256_text(source_text)
+            artifact_source_sha256 = str(artifact.get("source_sha256") or "")
+            task_source_sha256 = str((task or {}).get("source_sha256") or "")
+            hash_mismatch = bool(
+                (artifact_source_sha256
+                 and artifact_source_sha256 != source_sha256)
+                or (task_source_sha256 and task_source_sha256 != source_sha256)
+            )
+            if hash_mismatch or (
+                    task and task.get("text_content")
+                    and str(task.get("text_content")) != source_text):
+                report["counts"]["failed"] += 1
+                report["chunks"].append({
+                    "chunk_id": chunk_id, "chapter_id": cid_chapter,
+                    "status": "failed_stale_source",
+                    "previous_status": previous_status,
+                    "computed_source_sha256": source_sha256,
+                    "artifact_source_sha256": artifact_source_sha256,
+                    "task_source_sha256": task_source_sha256,
+                    "source_hash_mismatch": hash_mismatch,
+                    "source_hash_verified": False,
+                })
+                continue
+            recall_data = artifact.get("data")
+            if not isinstance(recall_data, dict):
+                report["counts"]["failed"] += 1
+                report["chunks"].append({
+                    "chunk_id": chunk_id, "chapter_id": cid_chapter,
+                    "status": "failed_invalid_recall_artifact",
+                    "previous_status": previous_status,
+                })
+                continue
+
+            agent.chapter_id = cid_chapter
+            try:
+                confirmed = agent._run_confirm_stage(
+                    chunk_id, source_text, recall_data, persist=apply,
+                )
+            except Exception as exc:
+                confirmed = None
+                confirm_error = f"{type(exc).__name__}: {exc}"
+            else:
+                confirm_error = ""
+            if confirmed is None:
+                report["counts"]["failed"] += 1
+                report["chunks"].append({
+                    "chunk_id": chunk_id, "chapter_id": cid_chapter,
+                    "status": "confirm_failed", "previous_status": previous_status,
+                    "error": confirm_error,
+                })
+                continue
+
+            report["counts"]["confirmed"] += 1
+            references = confirmed.get("references") or []
+            entities = confirmed.get("entities") or []
+            changes, dropped = agent._preview_reference_changes(source_text, references)
+            entity_before = agent._entity_source_map()
+            predicted_entity_sources = cls._entity_change_sources(entities, entity_before)
+            actionable = [c for c in changes if not c.get("locked")]
+            item: Dict[str, Any] = {
+                "chunk_id": chunk_id,
+                "chapter_id": cid_chapter,
+                "previous_status": previous_status,
+                "source_sha256": source_sha256,
+                "source_hash_verified": bool(
+                    artifact_source_sha256 or task_source_sha256),
+                "confirm_status": confirmed.get("status"),
+                "attempts": confirmed.get("attempts") or [],
+                "decision_changes": changes,
+                "dropped_sources": dropped,
+                "entity_sources": predicted_entity_sources,
+                "dirty": {},
+            }
+            if not apply:
+                item["status"] = "would_apply" if (actionable or predicted_entity_sources) else "no_change"
+                report["counts"][item["status"]] += 1
+                report["chunks"].append(item)
+                continue
+
+            affected_sources: List[str] = []
+            affected_chunks = set()
+            apply_result = agent._apply_reference_entries(
+                chunk_id, source_text, references, entities,
+                allow_revision=True, include_current=True,
+            )
+            affected_sources.extend(apply_result.get("changed_sources") or [])
+            entity_after = agent._entity_source_map()
+            actual_entity_sources: List[str] = []
+            for canonical, names in entity_after.items():
+                if canonical not in entity_before or set(names) != set(entity_before.get(canonical) or []):
+                    actual_entity_sources.extend(names)
+                    actual_entity_sources.extend(entity_before.get(canonical) or [])
+            affected_sources.extend(actual_entity_sources)
+            for source in dict.fromkeys(affected_sources):
+                affected_chunks.update(agent._find_chunks_containing(source))
+            if affected_sources:
+                affected_chunks.add(chunk_id)
+            if affected_chunks and scheduler is not None:
+                ordered = sorted(affected_chunks)
+                engine.take_pending_backtracks(ordered)
+                item["dirty"] = scheduler.trigger_backtrack(ordered)
+                report["counts"]["dirty"] += len(item["dirty"].get("dirty") or [])
+            item.update({
+                "status": "applied" if affected_sources else "no_change",
+                "affected_sources": list(dict.fromkeys(affected_sources)),
+                "affected_chunks": sorted(affected_chunks),
+                "locked_sources": apply_result.get("locked_sources") or [],
+            })
+            report["counts"][item["status"]] += 1
+            report["chunks"].append(item)
+
+        report["ok"] = report["counts"]["failed"] == 0
+        cls._write_repair_reports(output_root, report)
+        return report
+
+    @classmethod
+    def _write_repair_reports(cls, output_root: Path, report: Dict[str, Any]) -> None:
+        output_root = Path(output_root)
+        output_root.mkdir(parents=True, exist_ok=True)
+        json_path = output_root / "reference_repair_report.json"
+        md_path = output_root / "reference_repair_report.md"
+        tmp = json_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, json_path)
+        counts = report.get("counts") or {}
+        lines = [
+            "# Reference Confirmation Repair",
+            "",
+            f"- mode: {report.get('mode')}",
+            f"- ok: {report.get('ok')}",
+            f"- selected: {counts.get('selected', 0)}",
+            f"- confirmed: {counts.get('confirmed', 0)}",
+            f"- failed: {counts.get('failed', 0)}",
+            f"- would_apply: {counts.get('would_apply', 0)}",
+            f"- applied: {counts.get('applied', 0)}",
+            f"- no_change: {counts.get('no_change', 0)}",
+            f"- dirty: {counts.get('dirty', 0)}",
+            "",
+            "| chunk | status | changes | dirty |",
+            "|---|---|---:|---:|",
+        ]
+        for item in report.get("chunks") or []:
+            lines.append(
+                f"| {item.get('chunk_id')} | {item.get('status')} | "
+                f"{len(item.get('decision_changes') or [])} | "
+                f"{len((item.get('dirty') or {}).get('dirty') or [])} |"
+            )
+        md_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     def process_chunk(self, chunk_id: str, text_chunk: str, affected_chunks: List[str] = None):
         """处理单个文本块，识别典故并自动写入决策引擎，同时登记实体到注册表"""
@@ -285,13 +1047,17 @@ Schema 如下：
         parsed_data = self._parse_and_clean_json(raw_output)
         references = parsed_data.get("references", [])
         entities = parsed_data.get("entities", [])
+        self._persist_recall_artifact(
+            chunk_id, text_chunk, parsed_data,
+            model_name=model_name, params=params,
+        )
 
         # Round 118 P1-3: 两阶段 — DeepSeek 高召回初筛 + MiniMax 逐条复核定稿。
-        # 确认失败/禁用时静默回退召回结果（绝不丢数据）。
+        # 确认失败/禁用时 fail-open 回退召回结果，但状态与诊断落盘，绝不静默。
         confirmed = self._run_confirm_stage(chunk_id, text_chunk, parsed_data)
         if confirmed is not None:
             print(
-                f"🔬 [Reference Agent] 两阶段确认: references "
+                f"🔬 [Reference Agent] 两阶段确认[{confirmed.get('status', 'confirmed')}]: references "
                 f"{len(references)}→{len(confirmed['references'])}, entities "
                 f"{len(entities)}→{len(confirmed['entities'])}"
             )
@@ -303,48 +1069,12 @@ Schema 如下：
             print("  未发现深度典故或实体。")
             return
 
-        # 3. 将决策写入 Decision DB (Level 2: 典故)
-        for ref in references:
-            source = ref.get("source_text")
-            translation = ref.get("translated_term")
-            strategy = ref.get("strategy")
-            reason = f"【来源】{ref.get('allusion_target')} | 【策略】{strategy} | 【依据】{ref.get('reason')}"
-
-            if source and translation:
-                # L1 原文 attestation：source_text 必须是当前 chunk 原文中的
-                # 连续片段（空白/弯引号归一后）。模型曾把章节标题与双关
-                # 拼成 "Mr. Hyde ... Mr. Seek" 这种原文不存在的合成 key，
-                # 再因含大写词被升为 TERMINOLOGY；这种无出处硬约束会污染
-                # 全书名称统一，必须在写 Decision DB 前丢弃。
-                if not alias_attested_in_text(str(source), text_chunk):
-                    print(
-                        f"  ℹ️ [Reference Agent] 丢弃无原文出处的考据: "
-                        f"{str(source)[:80]}",
-                        file=sys.stderr,
-                    )
-                    continue
-                # 扫描全章所有包含该 source_text 的 chunk
-                all_affected = self._find_chunks_containing(source)
-                if affected_chunks:
-                    all_affected = list(set(all_affected) | set(affected_chunks))
-                # The current chunk is still at EXTRACTING_TERMS and will use
-                # this Decision in its own translation later in the same run.
-                # Queueing it now guarantees a redundant DIRTY rerun after it
-                # completes.  Only *other* completed chunks need backtracking.
-                all_affected = [cid for cid in all_affected
-                                if str(cid) != str(chunk_id)]
-
-                self.db.add_decision(
-                    level=self._reference_decision_level(ref),
-                    source=source,
-                    translation=translation,
-                    reason=reason,
-                    affected_chunks=all_affected,
-                )
-
-        # 4. 登记实体到 entity_registry (增量构建全书实体知识库)
-        if entities:
-            self._register_entities(chunk_id, entities, text_chunk)
+        # 3/4. 写 Decision DB + 登记 entity_registry（L1 原文 attestation 在
+        # _apply_reference_entries 内统一执行）。
+        self._apply_reference_entries(
+            chunk_id, text_chunk, references, entities,
+            affected_chunks=affected_chunks,
+        )
 
     def _register_entities(self, chunk_id: str, entities: List[Dict],
                            source_text: str = None):

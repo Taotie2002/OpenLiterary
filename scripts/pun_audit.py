@@ -39,6 +39,7 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 from src.book_lint import _scan_lines, _def_key, resolve_book_output_path  # noqa: E402
+from src.utils.text_match import strip_dehyphen_marks  # noqa: E402
 
 
 def _read_json(path, default=None):
@@ -163,7 +164,8 @@ def _is_pun_carrier_note(content: str, source: str) -> bool:
 def _anchor_hit(anchor: str, text: str) -> bool:
     if not anchor or len(anchor) < 2 or not text:
         return False
-    a = str(anchor).strip()
+    a = strip_dehyphen_marks(str(anchor).strip())
+    text = strip_dehyphen_marks(text)
     if _ASCII_WORD_RE.match(a):
         return re.search(r"(?<![A-Za-z])" + re.escape(a) + r"(?![A-Za-z])",
                          text, re.IGNORECASE) is not None
@@ -201,7 +203,9 @@ def audit(watchlist, texts, decision_texts, waivers, decision_renders=None) -> d
         key = source.lower()
         waived = key in waivers or any(a.lower() in waivers for a in anchors + src_anchors)
         decision_ok = bool(decision_texts) and any(
-            any(a.lower() in d for a in anchors + src_anchors) for d in decision_texts
+            any(a.lower() in strip_dehyphen_marks(d)
+                for a in anchors + src_anchors)
+            for d in decision_texts
         )
         render_anchors = []
         for sk, tr in (decision_renders or []):
@@ -267,6 +271,98 @@ def audit(watchlist, texts, decision_texts, waivers, decision_renders=None) -> d
     }
 
 
+def _first_landed_cjk_anchor(item: dict, texts) -> str:
+    """Return a Chinese rendering actually present in a final, if any.
+
+    The English source anchor is deliberately excluded: a final that merely
+    preserves ``(na-Baron)`` as a parenthetical has not proved that the pun was
+    rendered.  Backfill requires a CJK anchor so a glossary-only mention cannot
+    manufacture a Decision.
+    """
+    for anchor in item.get("anchors") or []:
+        surface = str(anchor).strip()
+        if len(surface) < 2 or not _CJK_RE.search(surface):
+            continue
+        if any(_anchor_hit(surface, text) for _label, text in texts):
+            return surface
+    return ""
+
+
+def _decision_key_present(db_path: Path, key: str) -> bool:
+    normalized = strip_dehyphen_marks(key).casefold().strip()
+    try:
+        con = sqlite3.connect(str(db_path))
+        rows = con.execute("SELECT source_key FROM decision_db").fetchall()
+        con.close()
+    except sqlite3.Error:
+        return False
+    return any(
+        strip_dehyphen_marks(str(row[0] or "")).casefold().strip() == normalized
+        for row in rows
+    )
+
+
+def seed_missing_decisions(watchlist, texts, result: dict, db_path: Path,
+                           apply: bool = False) -> list:
+    """Backfill pun Decisions for items whose CJK rendering already landed.
+
+    ``pipeline._seed_pun_decisions`` seeds at translation time.  A watchlist
+    entry added later, or an anchor stored with an EPUB ``-?`` soft-hyphen
+    marker, silently misses that window.  This maintenance path repairs only
+    the bookkeeping: it never edits prose and never dirties a chunk.
+    """
+    audited = {str(i.get("source") or "").strip(): i for i in result.get("items") or []}
+    planned = []
+    for item in watchlist:
+        if not isinstance(item, dict):
+            continue
+        source = str(item.get("source") or "").strip()
+        row = audited.get(source) or {}
+        if not source or row.get("decision_ok"):
+            continue
+        anchor = _first_landed_cjk_anchor(item, texts)
+        if not anchor:
+            continue
+        if _decision_key_present(db_path, source):
+            continue
+        strategy = str(item.get("strategy") or "").strip() or "双关需在译文保留笑点，必要时章末加注"
+        planned.append({
+            "source": source,
+            "anchor": anchor,
+            "translation": f"[双关·保留笑点] {strategy}",
+            "reason": f"pun_watchlist: {source}（正文落点已核销，补记裁决）",
+        })
+    if not planned or not apply:
+        return planned
+
+    import datetime
+    import shutil
+    backup = db_path.with_name(
+        db_path.name + ".bak-round166-pun-backfill-"
+        + datetime.datetime.now().strftime("%Y%m%dT%H%M%S"))
+    shutil.copy2(db_path, backup)
+    from src.core.decision_engine import DecisionEngine, DecisionLevel
+    engine = DecisionEngine(db_path=str(db_path))
+    try:
+        for action in planned:
+            engine.add_decision(
+                DecisionLevel.REFERENCE,
+                action["source"],
+                action["translation"],
+                action["reason"],
+                affected_chunks=None,
+            )
+            action["applied"] = True
+    finally:
+        try:
+            engine.conn.close()
+        except Exception:
+            pass
+    for action in planned:
+        action["backup"] = str(backup)
+    return planned
+
+
 def render_markdown(result: dict) -> str:
     s = result["summary"]
     lines = ["# 双关核销报告 (pun_audit)", "",
@@ -301,6 +397,10 @@ def main(argv=None) -> int:
     ap.add_argument("--md", default=None)
     ap.add_argument("--json", dest="json_out", default=None)
     ap.add_argument("--no-fail", action="store_true")
+    ap.add_argument("--seed-missing", action="store_true",
+                    help="补记正文已落点但 Decision DB 缺失的双关裁决（默认仅预演）")
+    ap.add_argument("--apply", action="store_true",
+                    help="配合 --seed-missing 真正写库；写前自动备份 decision_db.sqlite")
     args = ap.parse_args(argv)
 
     root = Path(args.project_root)
@@ -327,6 +427,24 @@ def main(argv=None) -> int:
         result = audit(watchlist, texts, decisions, waivers, decision_renders=renders)
         result["texts_scanned"] = len(texts)
         result["decisions_scanned"] = len(decisions)
+        if args.seed_missing:
+            db_path = root / "db" / "decision_db.sqlite"
+            seeded = seed_missing_decisions(
+                watchlist, texts, result, db_path, apply=bool(args.apply))
+            result["seeded_decisions"] = seeded
+            if seeded:
+                verb = "已补记" if args.apply else "待补记"
+                print(f"🧩 [pun_audit] {verb} {len(seeded)} 条双关裁决:")
+                for action in seeded:
+                    print(f"  - {action['source']} ← {action['anchor']}")
+                if args.apply:
+                    decisions = load_decision_texts(db_path)
+                    renders = load_decision_renders(db_path)
+                    result = audit(watchlist, texts, decisions, waivers,
+                                   decision_renders=renders)
+                    result["seeded_decisions"] = seeded
+                    result["texts_scanned"] = len(texts)
+                    result["decisions_scanned"] = len(decisions)
 
     md_path.parent.mkdir(parents=True, exist_ok=True)
     md_path.write_text(render_markdown(result), encoding="utf-8")

@@ -50,7 +50,7 @@ def test_postprocess_strips_frontmatter_and_inner_heading():
     ])
     out = postprocess_chunk_text(src_text, "ch03", 0)
     assert out == "\n".join([
-        "", "", "第一部 山间小屋", "", "他说：“早上好。”",
+        "第一部 山间小屋", "", "他说：“早上好。”",
         "关于第三章的内容，他早已忘记。",
     ])
 

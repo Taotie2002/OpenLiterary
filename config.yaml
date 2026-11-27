@@ -189,6 +189,13 @@ pipeline:
   reference_two_stage:
     enabled: true
     max_recall_chars: 12000
+    # 确认调用返回 200 但 reasoning 吃光 completion 预算时，同模型、同 prompt、
+    # 同 max_tokens 只降一次 effort（默认 none）再试；不改 max_tokens 硬顶。
+    # 降档后成功记 confirmed_no_thinking；两次都失败仍 fail-open 保留召回。
+    reasoning_recovery:
+      enabled: true
+      downgrade_effort: "none"
+      circuit_breaker_failures: 2  # 本进程连续两次推理耗尽后，后续确认直接走无思考档
 
   # 典故密度、长句和引文达到阈值时，把直译切到更强角色并提高 effort。
   difficulty_routing:

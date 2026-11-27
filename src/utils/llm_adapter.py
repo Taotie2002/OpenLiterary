@@ -160,6 +160,61 @@ class ContentSensitiveError(RuntimeError):
     status_code = 422
 
 
+class CompletionBudgetExhaustedError(RuntimeError):
+    """The provider stopped because the completion budget was consumed.
+
+    ``max_tokens`` is a *completion* budget: it includes hidden reasoning and
+    the visible answer.  A 200 response can therefore contain a valid message
+    with an empty body and ``finish_reason=length``.  Callers need a machine
+    readable diagnosis so they can lower effort once instead of treating the
+    call as an opaque network failure.
+    """
+
+    error_class = "completion_budget_exhausted"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        model: str = "",
+        effort: Optional[str] = None,
+        max_tokens: Any = None,
+        input_tokens: Any = None,
+        output_tokens: Any = None,
+        finish_reason: Any = None,
+        reasoning_chars: int = 0,
+        content_chars: int = 0,
+    ):
+        super().__init__(message)
+        self.model = str(model or "")
+        self.effort = str(effort) if effort is not None else None
+        self.max_tokens = max_tokens
+        self.input_tokens = input_tokens
+        self.output_tokens = output_tokens
+        self.finish_reason = str(finish_reason) if finish_reason is not None else ""
+        self.reasoning_chars = int(reasoning_chars or 0)
+        self.content_chars = int(content_chars or 0)
+
+    def diagnostics(self) -> Dict[str, Any]:
+        return {
+            "error_class": self.error_class,
+            "model": self.model,
+            "effort": self.effort,
+            "max_tokens": self.max_tokens,
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+            "finish_reason": self.finish_reason,
+            "reasoning_chars": self.reasoning_chars,
+            "content_chars": self.content_chars,
+        }
+
+
+class ReasoningExhaustedError(CompletionBudgetExhaustedError):
+    """Reasoning consumed the completion budget and left no usable answer."""
+
+    error_class = "reasoning_exhausted"
+
+
 _LOCAL_REQUEST_CONFIG_ERRORS = (
     requests.exceptions.InvalidSchema,
     requests.exceptions.MissingSchema,
@@ -477,6 +532,12 @@ class OpenAICompatibleAdapter(LLMAdapter):
         # Round 117: thinking 模式审计轨迹（reasoning_content 不混入主输出）
         self.last_reasoning = ""
         self.last_reasoning_only = False
+        # Round 165: machine-readable finish/budget diagnostics.  These are
+        # copied into the usage ledger and persisted by retry-aware callers.
+        self.last_finish_reason = ""
+        self.last_reasoning_chars = 0
+        self.last_content_chars = 0
+        self.last_error_class = ""
         # Round 129: 连续 429 计数（配额耗尽判定；成功响应即清零）
         self._consecutive_429 = 0
         # 初始化该 api_base 的限流器
@@ -541,7 +602,9 @@ class OpenAICompatibleAdapter(LLMAdapter):
 
         def _log_usage(status: str, *, response=None, usage_payload=None,
                        output_text=None, http_status=None,
-                       request_started=None) -> None:
+                       request_started=None, finish_reason=None,
+                       reasoning_chars=None, content_chars=None,
+                       error_class="") -> None:
             nonlocal request_logged
             request_logged = True
             usage = usage_payload or {}
@@ -580,6 +643,10 @@ class OpenAICompatibleAdapter(LLMAdapter):
                     int((time.monotonic() - request_started) * 1000)
                     if request_started is not None else None
                 ),
+                finish_reason=finish_reason,
+                reasoning_chars=reasoning_chars,
+                content_chars=content_chars,
+                error_class=error_class,
                 prompt=prompt,
                 response=output_text,
                 effort=effort,
@@ -592,6 +659,9 @@ class OpenAICompatibleAdapter(LLMAdapter):
         for attempt in range(self.max_retries):
             response = None
             usage = {}
+            finish_reason = ""
+            reasoning = ""
+            content = ""
             request_started = time.monotonic()
             transport_attempt += 1
             request_logged = False
@@ -665,7 +735,9 @@ class OpenAICompatibleAdapter(LLMAdapter):
                 response.raise_for_status()
                 self._consecutive_429 = 0
                 resp_json = response.json()
-                message = resp_json["choices"][0]["message"]
+                choice = resp_json["choices"][0]
+                message = choice["message"]
+                finish_reason = str(choice.get("finish_reason") or "")
                 # Round 27: 解析真实 token usage（OpenAI 兼容 API 标准字段）
                 usage = resp_json.get("usage") or {}
                 if usage:
@@ -680,6 +752,11 @@ class OpenAICompatibleAdapter(LLMAdapter):
                 content = message.get("content") or ""
                 reasoning = (message.get("reasoning_content")
                              or message.get("reasoning") or "")
+                self.last_finish_reason = finish_reason
+                self.last_reasoning_chars = len(reasoning)
+                self.last_content_chars = len(content)
+                self.last_reasoning_only = False
+                self.last_error_class = ""
                 # Round 117b: 部分 provider（如 MiniMax adaptive thinking）把推理内联在
                 # content 里（"<think…</think>正文"）。若 reasoning_content 为空，
                 # 把闭合的 think 块抽出为审计轨迹，正文只保留 think 之后的内容。
@@ -693,8 +770,19 @@ class OpenAICompatibleAdapter(LLMAdapter):
                         # 避免把半截推理当正文写入成品。
                         self.last_reasoning = content.strip()
                         self.last_reasoning_only = True
-                        raise RuntimeError(
-                            "模型输出为未闭合 think 块（疑推理截断），判定调用失败"
+                        self.last_reasoning_chars = len(self.last_reasoning)
+                        self.last_content_chars = len(content)
+                        self.last_error_class = ReasoningExhaustedError.error_class
+                        raise ReasoningExhaustedError(
+                            "模型输出为未闭合 think 块（疑推理截断），判定调用失败",
+                            model=payload.get("model") or model_name,
+                            effort=effort,
+                            max_tokens=max_tokens,
+                            input_tokens=usage.get("prompt_tokens"),
+                            output_tokens=usage.get("completion_tokens"),
+                            finish_reason=finish_reason,
+                            reasoning_chars=self.last_reasoning_chars,
+                            content_chars=self.last_content_chars,
                         )
                 self.last_reasoning = reasoning
                 if not content.strip() and reasoning:
@@ -702,23 +790,52 @@ class OpenAICompatibleAdapter(LLMAdapter):
                     # 旧行为把推理当译文返回，会把思维链污染进成品；现判定调用失败，
                     # 触发上层重试/兜底，绝不让 CoT 混入译文。
                     self.last_reasoning_only = True
-                    raise RuntimeError(
+                    self.last_error_class = ReasoningExhaustedError.error_class
+                    raise ReasoningExhaustedError(
                         f"模型仅输出推理、无正文（reasoning={len(reasoning)} chars）——"
-                        f"疑似 thinking 耗尽 max_tokens，判定调用失败"
+                        f"疑似 thinking 耗尽 max_tokens，判定调用失败",
+                        model=payload.get("model") or model_name,
+                        effort=effort,
+                        max_tokens=max_tokens,
+                        input_tokens=usage.get("prompt_tokens"),
+                        output_tokens=usage.get("completion_tokens"),
+                        finish_reason=finish_reason,
+                        reasoning_chars=len(reasoning),
+                        content_chars=len(content),
+                    )
+                if finish_reason == "length":
+                    self.last_error_class = CompletionBudgetExhaustedError.error_class
+                    raise CompletionBudgetExhaustedError(
+                        "模型输出被 max_tokens 截断（finish_reason=length），判定调用失败",
+                        model=payload.get("model") or model_name,
+                        effort=effort,
+                        max_tokens=max_tokens,
+                        input_tokens=usage.get("prompt_tokens"),
+                        output_tokens=usage.get("completion_tokens"),
+                        finish_reason=finish_reason,
+                        reasoning_chars=len(reasoning),
+                        content_chars=len(content),
                     )
                 _log_usage(
                     "ok", response=response, usage_payload=usage,
                     output_text=content, http_status=200,
                     request_started=request_started,
+                    finish_reason=finish_reason,
+                    reasoning_chars=len(reasoning),
+                    content_chars=len(content),
                 )
                 return content
-            except RuntimeError:
+            except RuntimeError as exc:
                 if not request_logged:
                     _log_usage(
                         "invalid_response", response=response,
                         usage_payload=usage,
                         output_text=(response.text if response is not None else None),
                         request_started=request_started,
+                        finish_reason=finish_reason,
+                        reasoning_chars=len(reasoning) if reasoning else None,
+                        content_chars=len(content) if content else None,
+                        error_class=getattr(exc, "error_class", type(exc).__name__),
                     )
                 raise
             except Exception as e:
@@ -816,6 +933,10 @@ class FallbackRoleAdapter(LLMAdapter):
         self._role_label = f"quota-fallback({self._primary_model_name})"
         self.last_reasoning = ""
         self.last_reasoning_only = False
+        self.last_finish_reason = ""
+        self.last_reasoning_chars = 0
+        self.last_content_chars = 0
+        self.last_error_class = ""
 
     @property
     def degraded(self) -> bool:
@@ -824,6 +945,10 @@ class FallbackRoleAdapter(LLMAdapter):
     def _sync_audit(self, adapter: LLMAdapter) -> None:
         self.last_reasoning = getattr(adapter, "last_reasoning", "")
         self.last_reasoning_only = getattr(adapter, "last_reasoning_only", False)
+        self.last_finish_reason = getattr(adapter, "last_finish_reason", "")
+        self.last_reasoning_chars = getattr(adapter, "last_reasoning_chars", 0)
+        self.last_content_chars = getattr(adapter, "last_content_chars", 0)
+        self.last_error_class = getattr(adapter, "last_error_class", "")
 
     def generate(self, prompt: str, model_name: str, max_tokens: int = 2048,
                  temperature: float = 0.3, **kwargs) -> str:

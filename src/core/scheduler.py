@@ -121,6 +121,7 @@ class TaskScheduler:
                 chunk_id TEXT PRIMARY KEY,
                 chapter_id TEXT,
                 text_content TEXT,
+                source_sha256 TEXT,
                 state TEXT NOT NULL,
                 retries INTEGER DEFAULT 0,
                 quality_retries INTEGER DEFAULT 0,
@@ -170,6 +171,25 @@ class TaskScheduler:
             self.conn.commit()
         except sqlite3.OperationalError:
             pass
+
+        # Round 165: 章/块 ID 可复用，必须把任务绑定到它实际消费的源文字节。
+        # 旧库先补列，再用当前 text_content 回填；下次 init 遇到同 ID 但不同
+        # 源文时据此 fail-closed 重置，而不是把旧书 COMPLETED 当成新书已完成。
+        cols = {row[1] for row in cursor.execute('PRAGMA table_info(chunk_tasks)')}
+        if 'source_sha256' not in cols:
+            cursor.execute('ALTER TABLE chunk_tasks ADD COLUMN source_sha256 TEXT')
+            self.conn.commit()
+        cursor.execute(
+            'SELECT chunk_id, text_content FROM chunk_tasks '
+            'WHERE source_sha256 IS NULL OR source_sha256 = ""'
+        )
+        for chunk_id, text_content in cursor.fetchall():
+            digest = hashlib.sha256(str(text_content or '').encode('utf-8')).hexdigest()
+            cursor.execute(
+                'UPDATE chunk_tasks SET source_sha256 = ? WHERE chunk_id = ?',
+                (digest, chunk_id),
+            )
+        self.conn.commit()
         
         # 批处理支持索引
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_state ON chunk_tasks(state)')
@@ -177,82 +197,130 @@ class TaskScheduler:
         self.conn.commit()
 
     def init_chapter_tasks(self, chapter_id: str, chunks: list[str], force: bool = False):
-        """批量注入章节任务
+        """批量注入章节任务，并把任务绑定到当前 chunk 源文字节。
 
-        Args:
-            chapter_id: 章节 ID
-            chunks: 切分后的文本块列表
-            force: 是否覆盖已存在的 chunk（同时重置 text_content 和 retries）
+        ``chNN_chunkNNN`` is a reusable slot, not proof that an old COMPLETED
+        row belongs to the book currently under ``input/``.  A source-text
+        mismatch therefore always resets the row, even without ``--force``.
+        ``--force`` keeps its Round 11 meaning only for unchanged COMPLETED
+        chunks (smart-force); it does not bless changed source bytes.
+
+        Returns a deterministic summary used by init/repair callers.  Existing
+        callers that ignore the return value keep their old behaviour.
         """
         cursor = self.conn.cursor()
-        # 记录执行前的行数，用于准确统计 overwritten（SQLite ON CONFLICT DO UPDATE 的 rowcount 总是 1）
-        if force:
-            cursor.execute('SELECT COUNT(*) FROM chunk_tasks WHERE chapter_id = ?', (chapter_id,))
-            count_before = cursor.fetchone()[0]
-            # Round 11: smart-force 模式——保留已 COMPLETED 的 chunk，避免重译浪费 LLM 调用
-            cursor.execute(
-                'SELECT chunk_id, state FROM chunk_tasks WHERE chapter_id = ?',
-                (chapter_id,)
-            )
-            existing_states = {row[0]: row[1] for row in cursor.fetchall()}
+        cursor.execute(
+            "SELECT chunk_id, state, text_content, source_sha256 "
+            "FROM chunk_tasks WHERE chapter_id = ?",
+            (chapter_id,),
+        )
+        existing = {row[0]: {
+            "state": row[1],
+            "text_content": row[2] or "",
+            "source_sha256": row[3] or "",
+        } for row in cursor.fetchall()}
+
+        incoming = {
+            f"{chapter_id}_chunk{i:03d}": text
+            for i, text in enumerate(chunks)
+        }
+        source_changed: List[str] = []
+        for chunk_id, text in incoming.items():
+            row = existing.get(chunk_id)
+            if not row:
+                continue
+            old_hash = row.get("source_sha256") or hashlib.sha256(
+                str(row.get("text_content") or "").encode("utf-8")
+            ).hexdigest()
+            if old_hash != hashlib.sha256(text.encode("utf-8")).hexdigest():
+                source_changed.append(chunk_id)
+        source_changed_set = set(source_changed)
+
         skipped = 0
         preserved_completed = 0
-        for i, text in enumerate(chunks):
-            chunk_id = f"{chapter_id}_chunk{i:03d}"
-            try:
-                if force:
-                    # Round 11: smart-force——若 chunk 已是 COMPLETED 状态，跳过重置（保留 final.json）
-                    if existing_states.get(chunk_id) == TaskState.COMPLETED.value:
-                        preserved_completed += 1
-                        continue
-                    # force 模式（但仅对非 COMPLETED）：覆盖 text_content 并完全重置
-                    # 让 PERMANENTLY_FAILED/FAILED/PENDING 任务可重新执行
-                    cursor.execute('''
-                        INSERT INTO chunk_tasks (chunk_id, chapter_id, text_content, state)
-                        VALUES (?, ?, ?, ?)
-                        ON CONFLICT(chunk_id) DO UPDATE SET
-                            text_content = excluded.text_content,
-                            state = ?,
-                            last_error = NULL,
-                            retries = 0,
-                            quality_retries = 0,
-                            retry_effort_overrides = NULL
-                    ''', (chunk_id, chapter_id, text, TaskState.PENDING.value, TaskState.PENDING.value))
-                else:
-                    cursor.execute('''
-                        INSERT INTO chunk_tasks (chunk_id, chapter_id, text_content, state)
-                        VALUES (?, ?, ?, ?)
-                    ''', (chunk_id, chapter_id, text, TaskState.PENDING.value))
-            except sqlite3.IntegrityError:
+        inserted = 0
+        reset = 0
+        for chunk_id, text in incoming.items():
+            digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            row = existing.get(chunk_id)
+            if row is None:
+                cursor.execute('''
+                    INSERT INTO chunk_tasks
+                        (chunk_id, chapter_id, text_content, source_sha256, state)
+                    VALUES (?, ?, ?, ?, ?)
+                ''', (chunk_id, chapter_id, text, digest, TaskState.PENDING.value))
+                inserted += 1
+                continue
+
+            changed = chunk_id in source_changed_set
+            if force and not changed and row.get("state") == TaskState.COMPLETED.value:
+                preserved_completed += 1
+                if not row.get("source_sha256"):
+                    cursor.execute(
+                        "UPDATE chunk_tasks SET source_sha256 = ? WHERE chunk_id = ?",
+                        (digest, chunk_id),
+                    )
+                continue
+            if not force and not changed:
                 skipped += 1
-        # --force 时删除不在新 chunk 列表中的旧 DB 行（避免 stale 行骗过产出校验）
-        if force:
-            new_ids = {f"{chapter_id}_chunk{i:03d}" for i in range(len(chunks))}
+                continue
+
+            cursor.execute('''
+                UPDATE chunk_tasks SET
+                    chapter_id = ?,
+                    text_content = ?,
+                    source_sha256 = ?,
+                    state = ?,
+                    last_error = NULL,
+                    retries = 0,
+                    quality_retries = 0,
+                    retry_effort_overrides = NULL,
+                    backtrack_rounds = 0,
+                    pf_requeues = 0,
+                    rescue_attempts = 0,
+                    rescue_stage = NULL,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE chunk_id = ?
+            ''', (chapter_id, text, digest, TaskState.PENDING.value, chunk_id))
+            reset += 1
+
+        # A changed source contract also invalidates rows beyond the new chunk
+        # count.  On an ordinary unchanged init, leave them for the gate to
+        # expose rather than mutating a possibly partial explicit chapter task.
+        orphan_ids: List[str] = []
+        if force or source_changed or len(existing) != len(incoming):
             cursor.execute('SELECT chunk_id FROM chunk_tasks WHERE chapter_id = ?', (chapter_id,))
-            old_ids = {row[0] for row in cursor.fetchall()}
-            orphan_ids = old_ids - new_ids
+            orphan_ids = sorted(set(row[0] for row in cursor.fetchall()) - set(incoming))
             if orphan_ids:
                 placeholders = ','.join(['?'] * len(orphan_ids))
-                cursor.execute(f'DELETE FROM chunk_tasks WHERE chunk_id IN ({placeholders})', tuple(orphan_ids))
-                print(f"  🧹 清理 {len(orphan_ids)} 个旧 chunk DB 行: {orphan_ids}")
+                cursor.execute(
+                    f'DELETE FROM chunk_tasks WHERE chunk_id IN ({placeholders})',
+                    tuple(orphan_ids),
+                )
         self.conn.commit()
-        # Round 11: smart-force 报告保留的 COMPLETED chunk 数
-        if force and preserved_completed:
-            print(f"  🔒 smart-force：保留 {preserved_completed} 个 COMPLETED chunk（不重译）")
 
-        # 用前后 COUNT 差值计算真正被覆盖的 chunk 数
-        # Round 11: 减去 preserved_completed（那些没动 DB 的），否则会显示"覆盖更新"全部 chunk
-        overwritten = 0
-        if force:
-            cursor.execute('SELECT COUNT(*) FROM chunk_tasks WHERE chapter_id = ?', (chapter_id,))
-            count_after = cursor.fetchone()[0]
-            inserted = max(count_after - count_before, 0)
-            overwritten = len(chunks) - inserted - preserved_completed
+        if source_changed:
+            print(f"  ♻️ 源文契约变化：重置 {len(source_changed)} 个同 ID 旧任务"
+                  f"（{source_changed[:5]}…）")
+        if force and preserved_completed:
+            print(f"  🔒 smart-force：保留 {preserved_completed} 个源文未变的 COMPLETED chunk（不重译）")
+        if orphan_ids:
+            print(f"  🧹 清理 {len(orphan_ids)} 个旧 chunk DB 行: {orphan_ids[:8]}")
+        if reset and force:
+            print(f"🔄 --force 模式：重置 {reset} 个非 COMPLETED/源文变化 chunk")
         if skipped > 0:
-            print(f"⚠️ 跳过 {skipped} 个已存在的 chunk（若原文已变更请使用 --force 重新初始化）")
-        if force and overwritten > 0:
-            print(f"🔄 --force 模式：覆盖更新 {overwritten} 个已有 chunk")
+            print(f"⚠️ 跳过 {skipped} 个已存在且源文一致的 chunk")
         print(f"✅ 章节 {chapter_id} 初始化完成，共 {len(chunks)} 个执行块。")
+        return {
+            "chapter_id": chapter_id,
+            "expected": len(incoming),
+            "inserted": inserted,
+            "reset": reset,
+            "skipped": skipped,
+            "preserved_completed": preserved_completed,
+            "source_changed": source_changed,
+            "orphans_removed": orphan_ids,
+        }
 
     def get_tasks_by_state(self, state: TaskState, batch_size: int = 10, chapter_id: str | None = None) -> List[Dict]:
         cursor = self.conn.cursor()

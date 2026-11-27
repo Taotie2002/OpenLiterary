@@ -1951,6 +1951,25 @@ def save_profile(profile: Dict[str, Any], path: Path) -> None:
     atomic_write_json(Path(path), profile)
 
 
+def bind_profile_source_inputs(profile: Dict[str, Any], input_dir: Path) -> Dict[str, Any]:
+    """Bind a sampled profile to the current chapter bytes.
+
+    A shallow profile is generated from a subset, but it is applied to every
+    chapter.  The gate therefore needs the hash of the full current input, not
+    only ``samples_used``; otherwise a profile from another book (or an older
+    split) is indistinguishable from a current one.
+    """
+    from src.artifact_freshness import chapter_hash_map
+
+    generation = dict(profile.get("generation") or {})
+    inputs = dict(generation.get("inputs") or {})
+    inputs["chapters"] = chapter_hash_map(Path(input_dir))
+    inputs["profile_version"] = PROFILE_VERSION
+    generation["inputs"] = inputs
+    profile["generation"] = generation
+    return profile
+
+
 def load_profile(path: Path) -> Optional[Dict[str, Any]]:
     """加载剖面文件；不存在/损坏返回 None（调用方安静跳过）。"""
     path = Path(path)
@@ -2114,6 +2133,7 @@ def generate_book_profile(
         }
 
     prof = build_profile(samples, llm_generate=llm_generate)
+    prof = bind_profile_source_inputs(prof, in_dir)
     # LLM 不可用时只回退中性 profile —— 不落盘，避免用空剖面遮蔽后续真实生成
     saved = prof.get("source") != "fallback"
     if saved:

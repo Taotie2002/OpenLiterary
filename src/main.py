@@ -202,7 +202,7 @@ _MUTATING_COMMANDS = {"pipeline", "init", "split", "style-profile", "story-graph
                       "decision-authority-align",
                       "decision-target-authority-repair", "term-form-contract",
                       "query-gold-set", "locked-target-authority-repair",
-                      "confirmed-term-drift-repair"}
+                      "confirmed-term-drift-repair", "reference-repair"}
 
 
 def _default_lock_path() -> Path:
@@ -364,8 +364,8 @@ def main():
     import argparse
     parser = argparse.ArgumentParser(description="SagaTrans — AI 文学语义编译系统")
     parser.add_argument("command", nargs="?", default="pipeline",
-                        choices=["pipeline", "init", "golden", "golden-gate", "memory", "debug", "split", "consistency", "consolidate", "finalize", "lint", "gate", "style-profile", "story-graph", "story-graph-query", "setup-payoff-audit", "drift-audit", "notes-normalize", "proofread", "book-repair", "book-link-audit", "pending-reconcile", "name-only-fastpath", "completed-name-repair", "confirmed-term-drift-repair", "name-authority-audit", "name-authority-align", "decision-authority-align", "decision-target-authority-repair", "locked-target-authority-repair", "term-form-audit", "locked-target-authority-audit", "term-form-contract", "query-gold-set", "requeue", "rescue", "qa-report", "recalibrate-critic", "usage-report", "usage-reconcile"],
-                        help="执行命令: pipeline (默认), init, golden, golden-gate, memory, debug, split, consistency, consolidate, finalize, lint, gate, style-profile, story-graph, story-graph-query, setup-payoff-audit, drift-audit, notes-normalize, proofread, book-repair, book-link-audit, pending-reconcile, name-only-fastpath, completed-name-repair, confirmed-term-drift-repair, name-authority-audit, name-authority-align, decision-authority-align, decision-target-authority-repair, locked-target-authority-repair, term-form-audit, locked-target-authority-audit, term-form-contract, query-gold-set, requeue, rescue, qa-report, recalibrate-critic, usage-report, usage-reconcile")
+                        choices=["pipeline", "init", "golden", "golden-gate", "memory", "debug", "split", "consistency", "consolidate", "finalize", "lint", "gate", "style-profile", "story-graph", "story-graph-query", "setup-payoff-audit", "drift-audit", "notes-normalize", "proofread", "book-repair", "book-link-audit", "pending-reconcile", "name-only-fastpath", "completed-name-repair", "confirmed-term-drift-repair", "name-authority-audit", "name-authority-align", "decision-authority-align", "decision-target-authority-repair", "locked-target-authority-repair", "term-form-audit", "locked-target-authority-audit", "term-form-contract", "query-gold-set", "reference-repair", "requeue", "rescue", "qa-report", "recalibrate-critic", "usage-report", "usage-reconcile"],
+                        help="执行命令: pipeline (默认), init, golden, golden-gate, memory, debug, split, consistency, consolidate, finalize, lint, gate, style-profile, story-graph, story-graph-query, setup-payoff-audit, drift-audit, notes-normalize, proofread, book-repair, book-link-audit, pending-reconcile, name-only-fastpath, completed-name-repair, confirmed-term-drift-repair, name-authority-audit, name-authority-align, decision-authority-align, decision-target-authority-repair, locked-target-authority-repair, term-form-audit, locked-target-authority-audit, term-form-contract, query-gold-set, reference-repair, requeue, rescue, qa-report, recalibrate-critic, usage-report, usage-reconcile")
     parser.add_argument("--chapter", default="ch01", help="章节 ID (默认: ch01)")
     parser.add_argument("--chapters", default=None,
                         help="style-profile 命令：抽样章节，逗号分隔（默认均匀抽 5 章）")
@@ -432,7 +432,7 @@ def main():
     parser.add_argument("--review-dirty-path", default="output/review_dirty.json",
                         help="pipeline --fix-from-review：review_dirty JSON 路径（默认 output/review_dirty.json）")
     parser.add_argument("--force", action="store_true",
-                        help="强制重新初始化（init）或强制重审已校准报告（recalibrate-critic）")
+                        help="强制重新初始化（init）、重审已校准报告（recalibrate-critic）或重跑已确认的 reference-repair")
     # 新增：split 命令专用参数
     parser.add_argument("--input", help="split 命令：输入文件路径（EPUB/TXT/MD）")
     parser.add_argument("--input-dir", default="input", help="split 命令：输出目录（默认 input/）")
@@ -443,7 +443,7 @@ def main():
     parser.add_argument("--min-chapter-size", type=int, default=1000,
                         help="split 命令：短于此字数的章节会被合并到下一章（默认 1000）")
     parser.add_argument("--apply", action="store_true",
-                        help="consistency / notes-normalize / proofread / book-repair：执行自动修正；book-repair 只做有 source/raw/literary 证据的确定性修复")
+                        help="consistency / notes-normalize / proofread / book-repair / reference-repair：执行自动修正；book-repair 只做有 source/raw/literary 证据的确定性修复")
     parser.add_argument("--safe-only", action="store_true",
                         help="pending-reconcile --apply：只消费 satisfied / 已 DIRTY 的 covered，outstanding 一律保留且不触发 DIRTY")
     parser.add_argument("--locked-target-only", action="store_true",
@@ -463,7 +463,7 @@ def main():
     parser.add_argument("--max-rounds", type=int, default=3,
                         help="consolidate 命令：最大收敛轮数（默认 3）")
     parser.add_argument("--chunks", default=None,
-                        help="requeue 命令：逗号分隔的 chunk_id；与 --from-ledger 二选一或并用")
+                        help="requeue/reference-repair 命令：逗号分隔的 chunk_id；requeue 可与 --from-ledger 并用")
     parser.add_argument("--from-ledger", action="store_true",
                         help="requeue 命令：从 output/rescue/failure_ledger.jsonl 选取仍隔离的 PF 块")
     parser.add_argument("--all", action="store_true",
@@ -1659,6 +1659,32 @@ def main():
                 for _rc_err in _rc_res["errors"][:12]:
                     print(f"   ❌ {_rc_err}", file=sys.stderr)
             sys.exit(0 if _rc_res.get("ok") else 1)
+        elif args.command == "reference-repair":
+            from src.agents.reference_agent import ReferenceAgent
+
+            _rr_root = Path(__file__).resolve().parent.parent
+            _rr_res = ReferenceAgent.run_repair(
+                root=_rr_root,
+                chapter_id=None if args.all else args.chapter,
+                chunks=args.chunks,
+                apply=bool(args.apply),
+                force=bool(args.force),
+            )
+            _rr_counts = _rr_res.get("counts") or {}
+            print(
+                f"🧪 reference-repair({_rr_res.get('mode')}): "
+                f"selected={_rr_counts.get('selected', 0)} "
+                f"confirmed={_rr_counts.get('confirmed', 0)} "
+                f"failed={_rr_counts.get('failed', 0)} "
+                f"would_apply={_rr_counts.get('would_apply', 0)} "
+                f"applied={_rr_counts.get('applied', 0)} "
+                f"no_change={_rr_counts.get('no_change', 0)} "
+                f"dirty={_rr_counts.get('dirty', 0)}"
+            )
+            for _rr_err in (_rr_res.get("errors") or [])[:12]:
+                print(f"   ❌ {_rr_err}", file=sys.stderr)
+            print(f"   报告: {_rr_root / 'output' / 'reference_repair_report.json'}")
+            sys.exit(0 if _rr_res.get("ok") else 1)
         elif args.command == "usage-report":
             from src.usage_ledger import (
                 build_usage_report,

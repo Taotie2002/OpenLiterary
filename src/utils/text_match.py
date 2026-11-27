@@ -4,6 +4,20 @@ import re
 from typing import List, Optional, Set, Tuple
 
 
+# EPUB extraction leaves a literal ``?`` next to a hyphen for a soft hyphen
+# (``Feyd-?Rautha``).  It is not prose punctuation; keeping it defeats every
+# canonical-key match.  Only question marks adjacent to a hyphen are removed,
+# so ordinary questions such as ``Why?`` remain untouched.
+_DEHYPHEN_MARK_RE = re.compile(r"(?<=-)\?|\?(?=-)")
+
+
+def strip_dehyphen_marks(text: str) -> str:
+    """Drop EPUB soft-hyphen placeholders while preserving real question marks."""
+    if not text or "?" not in text:
+        return text
+    return _DEHYPHEN_MARK_RE.sub("", text)
+
+
 # Round 69: 不同代码路径产出的 reject category 名称同义映射
 # 例: Jev verdict 用 "实体一致性违反"，pipeline entity_hard_fail 用 "实体一致性硬失败" / "实体一致性硬失败(降级)"
 # stagnation 检测需把这些视为同一类别，否则 ch32 实测 450+ retries 死循环（同一根因反复触发但不同 label）

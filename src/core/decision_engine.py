@@ -16,6 +16,7 @@ from typing import List, Optional, Tuple, Callable, Dict, Any
 
 from src.config import config as _config
 from src.utils.llm_adapter import robust_json_loads
+from src.utils.text_match import strip_dehyphen_marks
 
 
 _ARTICLE_PREFIX_RE = re.compile(
@@ -63,6 +64,8 @@ class DecisionEngine:
         """
         if not source or not text:
             return False
+        source = strip_dehyphen_marks(source)
+        text = strip_dehyphen_marks(text)
         raw_tokens = cls._EN_SOURCE_TOKEN_RE.findall(source)
         if cls._decision_source_case_sensitive(source):
             # The article itself is normally lower-case in the stored key

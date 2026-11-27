@@ -11,7 +11,7 @@ SagaTrans 把长篇小说翻译实现为一条**有状态、可审计、可回�
 ```text
 切分 → 风格剖面 → 直译 → 文学润色 → 多维审计 → 校准裁决
      → 决策回溯 → 全书收敛 → 终检修复 → 合并
-     → 注释/机械收口 → QA 重建 → lint → 十四项交付门禁 → 可选 EPUB3
+     → 注释/机械收口 → QA 重建 → lint → 十七项交付门禁 → 可选 EPUB3
 ```
 
 本项目面向的是“**零人工值守下的高质量候选稿**”，不是“无人值守的文学定稿”。代码负责守住事实、证据、状态和交付不变量；文学判断仍需要读者。
@@ -91,7 +91,7 @@ SagaTrans 的基本回答是：
 | 判断应当是制品，而不是隐式 prompt 状态 | 全书注记写入 `book_profile.json`，经 L1/L2 验证后供图谱与检索使用 |
 | 全局理解不应阻塞局部执行 | 判断层、图谱、查询 fail-open；无效注记丢弃或降级，不阻塞正文 |
 | 不确定性必须可恢复 | 每个 chunk 有版本、备份、merit 比较、DIRTY 队列、PF 复活预算和救援账本 |
-| 交付不能依赖“看起来完成” | 十四项确定性 gate 检查状态、产物、校准、fallback、机械排错、链接证据、回溯队列与用量账本 |
+| 交付不能依赖“看起来完成” | 十七项确定性 gate 检查状态、产物、校准、fallback、机械排错、链接证据、回溯队列、用量账本、源文契约与决策出处 |
 
 ---
 
@@ -153,7 +153,7 @@ source → raw.json → literary.json → critic_report.json → final.json
 | 交付证据层 | `output/build_manifest.json`、`output/logs/runs/<run_id>.*` | source → chunk → final → merged 血缘，以及运行事件与封存哈希 | 只读审计；不能手改后继续声称可交付 |
 | 成本观测层 | `output/ledger/llm_calls.jsonl` | 一次可计费请求一行：chunk/stage/retry/batch/provider/model/token | append-only；只用于核算与对账，不参与质量判定 |
 
-`src/` 是代码事实源；`src/translator_agent.py` 是自动生成的全量审计快照，**不是可脱离仓库独立运行的部署包**。生成器会 fail-closed 拒绝同名不同实现的顶层符号，检查函数体引用的全局名是否完整，并扫描函数体内未注册 shim 的 `from src.X import ...`；最后一类以 warning 报出，因为快照的独立运行仍需 `src/`、`config.yaml` 和依赖。当前已知的惰性导入缺口是 `src.drift_audit`、`src.decision_target_authority_repair` 和 `src.judges.pairwise`：它们在仓库模式下正常，单文件快照不承诺对应 CLI/仲裁路径可独立执行。`--check` 通过只表示快照可重复且生成门禁通过，不替代运行时业务测试。路径默认以项目根为基准；`story_graph.path` 和 `pipeline.model_probe.path` 可在 `config.yaml` 覆盖，其余默认值见各模块常量。
+`src/` 是代码事实源；`src/translator_agent.py` 是自动生成的全量审计快照，**不是可脱离仓库独立运行的部署包**。生成器会 fail-closed 拒绝同名不同实现的顶层符号，检查函数体引用的全局名是否完整，并扫描函数体内未注册 shim 的 `from src.X import ...`。对于已注册 shim 的模块，还做符号级检查：若导入的符号已在单体全局定义、却未注册到该模块 shim，直接 fail-closed（standalone 会 `ImportError`）；只有符号本身缺席且调用处带 `ImportError` fallback 时才降为 warning。当前已知的模块级惰性导入缺口是 `src.drift_audit`、`src.decision_target_authority_repair` 和 `src.judges.pairwise`：它们在仓库模式下正常，单文件快照不承诺对应 CLI/仲裁路径可独立执行。`--check` 通过只表示快照可重复且生成门禁通过，不替代运行时业务测试。路径默认以项目根为基准；`story_graph.path` 和 `pipeline.model_probe.path` 可在 `config.yaml` 覆盖，其余默认值见各模块常量。
 
 ### 3.2 Chunk 状态机
 
@@ -251,7 +251,7 @@ merge ────────────────────────�
 notes-normalize → proofread → qa-report → lint
       │
       ▼
-gate（①–⑭ fail-closed） ──► 可选 editor_review / EPUB3
+gate（①–⑰ fail-closed） ──► 可选 editor_review / EPUB3
 ```
 
 `editor_review`、`story-graph-query` 和 `setup-payoff-audit` 是研究/审读旁路，不在一键主流程内；它们不能替代 gate，也不能绕过 Decision DB 修改硬约束。
@@ -283,7 +283,7 @@ gate（①–⑭ fail-closed） ──► 可选 editor_review / EPUB3
 
 ### 5.3 初始化与 chunk 任务
 
-`init --chapter chXX` 做三件事：切 chunk、写入 `db/workflow.db`、写入韵文标签/旁路元数据。`--force` 是 smart-force：通常只重置未完成块，除非明确需要重建整个章节。
+`init --chapter chXX` 做三件事：切 chunk、写入 `db/workflow.db`、写入韵文标签/旁路元数据。每个任务行绑定当前 chunk 源文的 `text_content` 与 `source_sha256`。源文一旦变化，即使不加 `--force`，同 ID 旧任务也会被重置为 PENDING，旧 COMPLETED final 不能继续作为当前交付证据；`--force` 的 smart-force 只对“源文未变的 COMPLETED”保留不重译，不豁免源文变化。
 
 每个 chunk 的输入、状态、retry 计数和错误信息都在 workflow DB 中；进程中断后再次运行会从 DB 状态继续，而不是重新翻译所有内容。
 
@@ -312,6 +312,14 @@ gate（①–⑭ fail-closed） ──► 可选 editor_review / EPUB3
 救援只改状态机和候选稿，不会把失败稿升级为“通过”。如果最终仍有 `fallback=True` / `quality_waived=True` 的 final，gate ⑨ 会硬失败；不能靠 DB 的 `COMPLETED` 或进程退出码洗白。
 
 HTTP 422 且上游返回 `input new_sensitive` 时属于永久客户端拒绝，不进入普通 API 重试：pipeline 在第一次拒绝后立即持久化换角色 override，按 `retry_adaptation.sensitive_fallback_roles` 先跨 provider、再尝试已成功产出 raw 的 Qwen；只有所有备用角色都拒绝才隔离。该 override 按 chunk 落库，进程重启后仍然生效。
+
+#### 5.4.2 考据确认的 reasoning 耗尽恢复
+
+`task_routing.reference_confirmation.params_override.max_tokens` 是 **completion 预算**，包含 reasoning 与最终 JSON 正文，不是上下文窗口。上游可能返回 HTTP 200 但 reasoning 吃光 30000 tokens、正文为空；本网关还另有约 300s 非流式硬顶，因此不能靠无限放大 `max_tokens` 修复。
+
+确认阶段采用有界恢复：首次按配置 `effort=low`；命中 `ReasoningExhaustedError` 后，同模型、同 prompt、同 `max_tokens` 只降一次到 `none`。MiniMax 没有 `none` 档时不下发非法档位。连续两次推理耗尽会开启进程内熔断，后续确认直接走 `none`，避免每块先浪费 30000 tokens。两次都失败仍 fail-open 保留召回，不再静默。
+
+每次召回与确认分别写 `output/chXX/<chunk>_reference_recall.json` / `_reference_confirm.json`，汇总状态在 `output/reference_confirmation_status.json`。`reference-repair` 只从真实召回制品补确认，不重新考据、不伪造历史制品；默认跳过 previous_status 已确认的块，`--force` 强制重跑并重新校验源文哈希；召回制品或 workflow 行的 `source_sha256` 与当前源文不一致时拒绝执行，只有 `--apply` 才写 Decision DB 并对真实变化的受影响块定向 DIRTY。
 
 ### 5.5 全书收敛与回溯治理
 
@@ -388,7 +396,7 @@ merge 是唯一把 per-chunk finals 组装成成书的阶段。它同时完成�
 4. `lint`：同时检查 chunk 级 final 和合并后的整书，输出 `output/book_lint.md`。
 5. 可选 `consistency --apply`：命名一致性校正；默认只报告，避免普通词被误替换。
 
-### 5.11 交付门禁：十四项 fail-closed 不变量
+### 5.11 交付门禁：十七项 fail-closed 不变量
 
 `gate` 默认检查：
 
@@ -405,9 +413,14 @@ merge 是唯一把 per-chunk finals 组装成成书的阶段。它同时完成�
 11. **全书修复**：book-repair 无待修/未决高危项，当前 final 与修复 manifest 一致；
 12. **全书链接**：`output/build_manifest.json` 存在且 source/chunk/final/merged 哈希与顺序一致；manifest 的 run 证据存在，JSONL 事件序列有效；若已封存，封存前缀必须有效。代码兜底值是 `book_link_required=false`，但本仓库 `config.yaml` 明确为 `true`；项目根存在 `config.yaml` 却无法解析 `gate.book_link_required` 时 fail-closed。严格交付审计再加 `--require-sealed`；
 13. **回溯队列**：`pending_backtrack` 不得存在未解释的 outstanding/blocked/orphan；satisfied/covered 必须由受控 apply 路径消费；
-14. **用量账本**：凡 critic 报告记录了 System One `logical_call_id`，账本中必须有同源的 `provider_usage` 记录；缺记录、token 不一致或账本 malformed/duplicate 均判红。没有该字段的旧书自动跳过，不要求伪造历史账本。
+14. **用量账本**：交付 gate 只扫描当前 workflow.db 任务中的 critic 报告；凡报告带 System One `logical_call_id`，账本中必须有同源 `provider_usage` 记录，缺记录或 token 不一致判红。当前任务内没有该字段的旧报告只告警、不进覆盖率分母；任务之外的历史报告不进 gate 范围。账本 malformed/duplicate 仍判红；
+15. **⑮ 工作队列源文一致性**：按当前 `input/ch*.md` 重新切分，逐块核对 workflow.db 的 `text_content` / `source_sha256`；章号复用但源文变了、缺块、多块或跨书残留都判红。没有 `input/` 的最小测试项目按 `not_applicable` 跳过；
+16. **⑯ 风格剖面新鲜度**：`input/book_profile.json` 的 `generation.inputs.chapters` 必须记录并匹配当前全书每章哈希；缺失（untracked）、过期或记录到不存在的章都判红，先重跑 `style-profile --force`。没有 `input/` 时跳过；
+17. **⑰ 决策源文出处**：Decision DB 的每个非空 `source_key` 必须仍能在当前书源中观察到；跨书残留、错误提取或换书后未清理都判红。没有 Decision DB 时跳过。
 
-⑭ 默认由 `pipeline.final_gate.enforce_usage_ledger: true` 启用；改成 `false` 只会把它降为 warning，生产交付不应关闭。它检查的是成本与调用证据是否同源，不替代译文质量判断。
+⑭ 默认由 `pipeline.final_gate.enforce_usage_ledger: true` 启用；改成 `false` 只会把它降为 warning，生产交付不应关闭。它检查的是成本与调用证据是否同源，不替代译文质量判断。⑮⑯⑰ 在存在 `input/` / Decision DB 时始终 fail-closed，没有对应书源时按 `not_applicable` 跳过。
+
+手工全书 `usage-reconcile --require-critic` 与 gate ⑭ 的范围不同：前者按全树 critic 报告严格审计，适合证明整本账本完整；后者只审计当前 workflow 任务，避免旧书或残留报告稀释分母。两者都不要求为没有 `logical_call_id` 的历史报告伪造账本。
 
 `--clean` 必须在 gate 之后执行，并且只在 gate 全绿时执行。gate ⑧ 需要读取每个 chunk 的 `critic_report.json` 中的 `_backend_path`，并用 `_final_binding` / `_reaudit` / `_audit_target` 及已验证修复链核算它是否真的对应当前 final；提前清理会导致审计缺证。一键脚本已固定顺序并加了 `gate_ok` 守卫；gate 失败时会保留全部中间产物。
 
@@ -715,7 +728,7 @@ python3 -m pip install pytest
 
 | 选项 | 作用 |
 | --- | --- |
-| `--force` | 强制重新初始化章节（smart-force 主要重置未完成块） |
+| `--force` | smart-force：源文未变的 COMPLETED 块保留不重译；源文变化或未完成块会重置。不能把旧书同名 chunk 的 final 当当前交付证据 |
 | `--dry-run` | 使用 mock 后端；不消耗模型额度，gate 跳过 |
 | `--skip-epub` | 不转换输入，直接使用现有 `input/ch*.md` |
 | `--reset` | 破坏性重置：删除 DB（含 WAL/SHM）、`db/chunk_tags.json`、`output/` 和 **`input/`**；仅在交互终端提示确认，非交互调用直接删除 |
@@ -761,6 +774,7 @@ python3 -m src.main lint
 python3 -m src.main gate
 python3 scripts/editor_review.py --global --review-dirty
 python3 scripts/pun_audit.py
+python3 scripts/pun_audit.py --seed-missing --apply  # 补记正文已落点但 Decision DB 缺失的双关裁决（写前备份；省略 --apply 仅预演）
 python3 scripts/literary_metrics.py --print
 python3 scripts/build_epub.py --md "output/<书名>.md" --out output/book.epub
 ```
@@ -773,7 +787,7 @@ python3 scripts/build_epub.py --md "output/<书名>.md" --out output/book.epub
 | --- | --- |
 | `pipeline --chapter chXX` | 跑一章的翻译/润色/审计/裁决/回溯闭环 |
 | `pipeline --fix-from-review` | 读取 `review_dirty.json`，二次校验锚句后定向重跑 P0 chunk |
-| `init --chapter chXX [--force]` | 切 chunk、写 workflow DB、登记韵文/旁路元数据 |
+| `init --chapter chXX [--force]` | 切 chunk、写 workflow DB（绑定 `text_content` / `source_sha256`）、登记韵文/旁路元数据；源文变化会重置同 ID 旧任务 |
 | `split --input ...` | EPUB/TXT/MD 切章，生成 `input/chXX.md` 与转换审计 |
 | `rescue [--chapter chXX / --all] [--apply] [--reset-rescue-budget]` | 扫描 PF/FAILED/DIRTY/fallback final；默认只读，`--apply` 执行定向救援 |
 | `requeue --chapter chXX [--chunks ...] [--from-ledger] [--force]` | 将指定/账本记录的 PF 块放回 DIRTY；消耗 `pf_requeue_max` 预算 |
@@ -805,6 +819,7 @@ python3 scripts/build_epub.py --md "output/<书名>.md" --out output/book.epub
 | `setup-payoff-audit [--llm --l2 --apply]` | 伏笔候选审计；只有 `--apply` 才受控提升已验证配对 |
 | `drift-audit` | 章级语域/句长漂移诊断；`--jev` 是历史参数名 |
 | `query-gold-set` | 生成/维护图谱检索评测集 |
+| `reference-repair [--chapter chXX / --all] [--chunks ...] [--apply] [--force]` | 从真实 recall 制品只重跑考据确认；默认预览，`--apply` 才写 Decision DB 并定向 DIRTY |
 
 #### 成书与交付
 
@@ -815,7 +830,7 @@ python3 scripts/build_epub.py --md "output/<书名>.md" --out output/book.epub
 | `notes-normalize --apply` | 注释去重、孤儿改锚、顺编号 |
 | `proofread [--apply]` | 成书机械排错；默认只报告，`--apply` 仅删拼接残留标题/不可见字符 |
 | `qa-report` | 从当前 final 重建机器可核验的 QA_REPORT；写命令受单实例锁保护 |
-| `lint` / `gate` | 成书格式检查；十四项交付不变量检查 |
+| `lint` / `gate` | 成书格式检查；十七项交付不变量检查 |
 | `book-link-audit [--require-sealed]` | 重新推导 source → chunk → final → merged 链接，校验 manifest 与运行日志封存 |
 | `book-link-audit --update-merged --stage ...` | 在 notes-normalize / proofread 后更新 merged 哈希与阶段历史 |
 | `golden` / `golden-gate [--ab]` | Golden Set 跑分、模型×effort A/B、人工基线动态门禁 |
@@ -850,7 +865,7 @@ python3 scripts/sync_book_lint_mirror.py --check
 python3 -c "import yaml; yaml.safe_load(open('config.yaml', encoding='utf-8'))"
 ```
 
-`build_integrated.py` 在生成和 `--check` 时做两道生成门禁：symtable 自由名扫描，以及 AST 顶层符号冲突扫描。任何“函数体引用未定义全局名”的缺口，或“同名但实现不同、会被后定义覆盖”的顶层符号，都会直接失败，不再只比较字节。CI 使用 Python 3.10 和 3.13 两个解释器跑同一套测试；`TestPython310SyntaxCompat` 只检查语法，因此新增代码还应避免依赖仅某个解释器环境里偶然存在的包。真实付费模型 A/B 必须保留报告并区分 mock、legacy、校准 System One 的结果。
+`build_integrated.py` 在生成和 `--check` 时做三道生成门禁：symtable 自由名扫描、AST 顶层符号冲突扫描，以及函数体内 `src.*` 惰性导入的模块/符号 shim 扫描。任何“函数体引用未定义全局名”的缺口、“同名但实现不同、会被后定义覆盖”的顶层符号，或“符号已在单体全局定义但对应 shim 未注册”的缺口，都会直接失败；只有带调用处 fallback 的缺席符号保留 warning。CI 使用 Python 3.10 和 3.13 两个解释器跑同一套测试；`TestPython310SyntaxCompat` 只检查语法，因此新增代码还应避免依赖仅某个解释器环境里偶然存在的包。真实付费模型 A/B 必须保留报告并区分 mock、legacy、校准 System One 的结果。
 
 仓库根目录的 `pytest.ini` 固定设置 `tmp_path_retention_policy = failed`：通过用例的临时目录随会话回收，仅失败用例保留现场。这样即使 CI 或受限容器的 `/tmp` 很小，也不会因为数千个成功用例的历史临时目录累积而触发 `ENOSPC`；无需手工设置 `TMPDIR`。单体配置契约测试直接读取 `src/translator_agent.py`，只在子进程中隔离 `cwd` 与 `PYTHONPATH`，不再复制整份单体脚本。
 
@@ -860,7 +875,7 @@ python3 -c "import yaml; yaml.safe_load(open('config.yaml', encoding='utf-8'))"
 
 - OpenAI-compatible HTTP：每个 transport attempt 一行，包括 400 剥离 effort 后的重发、429/5xx 重试和网络失败；成功行必须带服务端 `usage`；
 - System One / MoArk d3：每个 `system_one` batch 一行；同一逻辑裁决的多个 batch 共享 `logical_call_id`；
-- 每行记录 `run_id / command / chapter_id / chunk_id / stage / task_type / scheduler_retry / quality_retry / backtrack_round / rescue_attempt / logical_call_id / batch_index / batch_count / backend / provider / model / role / input_tokens / output_tokens / total_tokens / token_source / status / latency_ms`；
+- 每行记录 `run_id / command / chapter_id / chunk_id / stage / task_type / scheduler_retry / quality_retry / backtrack_round / rescue_attempt / logical_call_id / batch_index / batch_count / backend / provider / model / role / input_tokens / output_tokens / total_tokens / token_source / status / latency_ms / finish_reason / reasoning_chars / content_chars / error_class`；
 - 账本不保存 prompt 或 response 正文，只保存 SHA-256 和字符数，避免把译文、密钥或模型输出二次落盘；
 - `_backend_diagnostics` 会记录 `logical_call_id`，因此 critic 报告能和账本逐次请求对账，而不是只信进程内累计计数器。
 
@@ -885,6 +900,8 @@ python3 -m src.main usage-reconcile --require-critic \
 
 默认路径可用 `SAGATRANS_USAGE_LEDGER_PATH` 覆盖；`SAGATRANS_USAGE_LEDGER=0` 关闭写入，`SAGATRANS_USAGE_LEDGER_STRICT=1` 让写入失败阻断调用。写入默认 fail-open，避免观测层故障拖垮翻译；`usage-reconcile` 则 fail-closed：malformed/重复 `call_uid`、成功请求缺 provider usage、critic token 不一致都会返回非零。旧 critic 报告没有账本证据时只告警；加 `--require-critic` 才把覆盖率不足判红。历史 `cost_summary.total_llm_calls` 是进程级计数器，不能替代本账本。
 
+交付 `gate` ⑭ 的范围更窄：只扫描当前 `workflow.db` 任务中的 critic 报告，并只要求带 `logical_call_id` 的报告全部有同源账本；当前任务之外的历史报告不进分母，当前任务内没有 id 的旧报告只告警。手工全书 `--require-critic` 仍按全树报告严格审计。
+
 测试进程有一条硬隔离：pytest 运行时若没有显式设置 `SAGATRANS_USAGE_LEDGER_PATH`，所有模型调用只执行、不记账，防止单元测试的假调用污染生产账本。对账同样不采用“猜同一 chunk 最新一次调用”的宽松匹配；critic 报告必须携带 `logical_call_id`，且其 token 必须与该逻辑调用的全部 batch 求和一致。旧报告缺这个字段就只能作为历史告警，不能算作已对账覆盖。
 
 `usage-reconcile` 不带 `--usage-chapter` / `--usage-chunk` 时执行全书严格审计，因此账本启用前的 953 份旧报告会让 `--require-critic` 判红；这是预期行为，不是流水线故障。正常增量运行时可先用 chunk 范围验证刚产生的证据。注意 `pipeline --chapter chXX` 在队列已全部 `COMPLETED` 时没有模型调用，账本自然仍为 0；要生成一条可核验探针，使用 `recalibrate-critic --chapter chXX --chunks chXX_chunkNNN --apply --force` 重审一个指定块。
@@ -897,7 +914,7 @@ python3 -m src.main usage-reconcile --require-critic \
 4. `book-repair --apply` 返回 0，`pending=0 / blocking=0`；
 5. `recalibrate-critic --all --apply` 完成，`stale=0`；
 6. `book-link-audit --require-sealed` 通过；
-7. `gate` ①–⑭ 全绿；
+7. `gate` ①–⑰ 全绿；
 8. `build_integrated.py --check`、`sync_book_lint_mirror.py --check`、双解释器全量测试通过。
 
 任何一项失败都不应通过删除报告、伪造 manifest 或 `--allow-incomplete` 绕过。
@@ -981,7 +998,7 @@ python3 -m src.main usage-reconcile --require-critic \
 - 校准裁决：`100.0%`（`backends={'jev': 95}`；`exact=95`、`repaired=0`、`stale=0`、`unbound=0`）；
 - book-repair：`pending=0`、`blocking=0`；
 - pending_backtrack：0；
-- gate：①–⑭ 全绿；
+- gate：Round 164 运行时为 ①–⑭ 全绿；Round 166 当前清单为 ①–⑰（见 5.11）；
 - 用量账本：critic 覆盖 `95/95`、`provider_calls=414`、`warnings=0`；
 - 运行证据：`book-link-audit --require-sealed` 为 `passed=48 / failed=0`；
 - 解释器回归（Round 164 代码基线）：Python 3.10 与 3.13 均为 `2617 passed, 11 skipped`；
