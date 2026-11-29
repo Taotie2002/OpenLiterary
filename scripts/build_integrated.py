@@ -1315,7 +1315,9 @@ _SRC_SUBMODULES = {
                         "_is_common_word_variant",
                         # Round 134: 名称统一 pass（配置 / LLM 候选裁决 / 全文应用）
                         "_load_name_unification_cfg", "_vet_name_drift_candidates",
-                        "_apply_name_unification_pass"],
+                        "_apply_name_unification_pass",
+                        # Round 173: 兜底块祖先覆盖判定
+                        "_fallback_already_represented"],
     "src.splitters": ["EpubSplitter", "TextSplitter", "MdSplitter",
                       "_splitter_log_info", "_splitter_log_ok", "_splitter_log_warn", "_splitter_log_err",
                       "_normalize_chapter_title", "_normalize_scores",
@@ -1635,7 +1637,7 @@ def build_section_13() -> str:
             "_VERSE_HEURISTIC_MAX_LINE", "_VERSE_HEURISTIC_MIN_BR", "_VERSE_HEURISTIC_SHORT_RATIO", "_VERSE_TAG_ATTR",
             "_audit_tokens_with_pos", "_audit_whitelist_spans", "_block_element_text", "_build_verse_manifest",
             "_check_title_present", "_el_verse_tag", "_epub_clean_html_text_ex", "_epub_extract_title",
-            "_epub_oracle_text", "_extract_block_text", "_mark_verse_elements",
+            "_epub_oracle_text", "_extract_block_text", "_fallback_already_represented", "_mark_verse_elements",
             "_epub_toc_path_index", "_build_chapter_structure_manifest",
             "_audit_chapter_structure", "run_conversion_audit",
         ]),

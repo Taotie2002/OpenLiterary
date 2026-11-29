@@ -17,7 +17,7 @@ SagaTrans 把长篇小说翻译实现为一条**有状态、可审计、可回�
 
 项目目标是“**零人工值守下的高质量候选稿**”，不是“无人值守的文学定稿”。代码负责守住事实、证据、状态和交付不变量；文学判断仍需要读者。
 
-当前版本：**Round 172**。Python 3.10+，CI 覆盖 3.10 与 3.13；Round 172 双解释器全量回归为 `2732 passed, 10 skipped`。
+当前版本：**Round 173**。Python 3.10+，CI 覆盖 3.10 与 3.13；Round 173 双解释器全量回归为 `2735 passed, 11 skipped`。
 
 ---
 
@@ -239,7 +239,7 @@ preflight → split/EPUB → profile → init → pipeline → rescue
 2. **产物数量**：每章 final 数等于 DB 任务数，且无不应存在的 backup。
 3. **QA_REPORT**：无 fallback，`final_count`、chunk 集合和每块哈希与当前 final 一致。
 4. **book lint**：无 failure；warning 保留在 `book_lint.md`。
-5. **转换审计**：覆盖率达标；EPUB 还必须保留 Part/章层级与唯一标题。
+5. **转换审计**：全书覆盖率 ≥99.5% 且单章 ≥90%；EPUB 还必须保留 Part/章层级与唯一标题。
 6. **韵文对齐**：`verse_lint` 无失败。
 7. **双关 watchlist**：核销覆盖完整，无未解释 uncovered。
 8. **校准裁决**：critic 证据与当前 final 形成 `exact/repaired`，或明确标为 legacy；`stale`、缺失、解析失败均判红。
@@ -485,7 +485,7 @@ python3 scripts/build_epub.py --md "output/<书名>.md" --out output/book.epub
 | `pipeline --chapter chXX` | 跑一章的翻译/润色/审计/裁决/回溯闭环 |
 | `pipeline --fix-from-review` | 读取 `review_dirty.json`，二次校验锚句后定向重跑 P0 chunk |
 | `init --chapter chXX [--force]` | 切 chunk、写 workflow DB、绑定 `source_sha256`；源文一旦变化，同 ID 旧任务会重置；旧 COMPLETED 的 final 也会被作废 |
-| `split --input ...` | EPUB/TXT/MD 切章，生成 `input/chXX.md` 与转换审计 |
+| `split --input ...` | EPUB/TXT/MD 切章；保留 p/标题/pre 与 blockquote/li/dl/table/cite 兜底内容，生成 `input/chXX.md` 与转换审计 |
 | `rescue [--chapter chXX / --all] [--apply]` | 扫描 PF/FAILED/DIRTY/fallback final；默认只读 |
 | `requeue --chapter chXX [--chunks ...] [--from-ledger] [--force]` | 将指定 PF 块放回 DIRTY；消耗 `pf_requeue_max` 预算 |
 | `consolidate --max-rounds N` | 消费 pending backtrack，接管所有非 COMPLETED 状态 |
@@ -637,7 +637,7 @@ python3 -m src.main usage-reconcile --require-critic \
 
 ## 11. 生产基线
 
-### Round 170 生产运行 · 《一九八四》（Round 172 复验）
+### Round 170 生产运行 · 《一九八四》（Round 173 复验）
 
 - 23 章（3 个 Part：8 / 9 / 6 章）、387 个 chunk；
 - `387/387 COMPLETED`，missing 0、orphan 0、`final_backup=0`；
@@ -646,7 +646,7 @@ python3 -m src.main usage-reconcile --require-critic \
 - 用量账本：critic 覆盖 387/387，provider_calls=2581，warnings=0；
 - 考据注：164 条 `RETAIN_AND_ANNOTATE` → 132 个机械可交付唯一译名；累计 inserted=90 / existing=42；normalize+verify 后 `verified / existing=132 / not_found=0`；132/132 evidence 有效；
 - gate 十八项全绿：⑱ `selected=132 / existing=132 / evidence_checked=132`，`eligible=132 / covered=132 / uncovered=0`；
-- 双解释器全量回归（Round 172 当前状态）：Python 3.10 与 3.13 均 `2732 passed, 10 skipped`。
+- 双解释器全量回归（Round 173 当前状态）：Python 3.10 与 3.13 均 `2735 passed, 11 skipped`。
 
 历史基线：《沙丘》953 chunk 重放用于验证大规模分片与注记链路；《化身博士》95 chunk 用于验证 Round 164 交付证据链。两者不替代当前生产基线。
 

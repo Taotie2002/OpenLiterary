@@ -16050,10 +16050,20 @@ class EpubSplitter:
                     f"{self.audit_result['overall'] * 100:.2f}% "
                     f"(报告: {self.audit_result['report_path']})")
             else:
+                _detail = ""
+                _below = self.audit_result.get("below_floor") or []
+                if _below:
+                    _detail = "；低于单章下限: " + "、".join(
+                        f"{x['chapter']} {x['coverage'] * 100:.3f}%"
+                        for x in _below)
+                _structure = self.audit_result.get("structure") or {}
+                if _structure and not _structure.get("ok", True):
+                    _detail += "；目录结构不完整"
                 _splitter_log_err(
                     "转换完整性审计未通过：覆盖率 "
                     f"{self.audit_result['overall'] * 100:.3f}% "
-                    f"(阈值 {_AUDIT_COVERAGE_THRESHOLD * 100:.1f}%)，"
+                    f"(阈值 {_AUDIT_COVERAGE_THRESHOLD * 100:.1f}%)"
+                    f"{_detail}，"
                     f"详见 {self.audit_result['report_path']}")
         except Exception as e:
             # 审计异常按「未通过」处理（fail-closed，防盲区放行）
@@ -21923,7 +21933,7 @@ _AUDIT_TOC_SCAN_LINES = 120
 _AUDIT_TOKEN_RE = re.compile(r'[A-Za-z0-9]+|[\u4e00-\u9fff]')
 
 
-_FALLBACK_BLOCK_TAGS = ['blockquote', 'li', 'dd', 'dt', 'tr', 'table']
+_FALLBACK_BLOCK_TAGS = ['blockquote', 'li', 'dd', 'dt', 'tr', 'table', 'cite']
 
 
 _PRIMARY_BLOCK_TAGS = ['p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'pre']
@@ -22198,6 +22208,8 @@ def _extract_block_text(root, verse_out: Optional[list] = None) -> str:
     parts = []
     for el in root.find_all(_PRIMARY_BLOCK_TAGS + _FALLBACK_BLOCK_TAGS):
         if el.name in _FALLBACK_BLOCK_TAGS:
+            if _fallback_already_represented(el):
+                continue
             # 兜底仅取「主路径不可见」的元素：含主块级后代（已被主路径提取）
             # 或含更内层兜底元素（避免重复提取）时跳过
             if el.find(_PRIMARY_BLOCK_TAGS) or el.find(_FALLBACK_BLOCK_TAGS):
@@ -22210,6 +22222,22 @@ def _extract_block_text(root, verse_out: Optional[list] = None) -> str:
                 if tag:
                     verse_out.append({'tag': tag, 'text': t})
     return '\n\n'.join(parts)
+
+
+def _fallback_already_represented(el) -> bool:
+    """兜底元素是否已被祖先块覆盖，避免 inline cite 等重复提取。"""
+    parent = el.parent
+    while parent is not None:
+        if parent.name in _PRIMARY_BLOCK_TAGS:
+            return True
+        # 祖先兜底块只有在自己没有更内层块时才会被单独提取；否则它会被
+        # 跳过，当前元素仍需按文档顺序自行提取。
+        if (parent.name in _FALLBACK_BLOCK_TAGS
+                and not parent.find(_PRIMARY_BLOCK_TAGS)
+                and not parent.find(_FALLBACK_BLOCK_TAGS)):
+            return True
+        parent = parent.parent
+    return False
 
 
 def _mark_verse_elements(soup) -> None:
@@ -22479,6 +22507,11 @@ def run_conversion_audit(
 
     overall = (1.0 - total_missing / total_oracle) if total_oracle else 1.0
     min_cov = min((r['coverage'] for r in chapter_results.values()), default=1.0)
+    below_floor = [
+        {'chapter': ch_id, 'coverage': r['coverage']}
+        for ch_id, r in chapter_results.items()
+        if r['coverage'] < _AUDIT_CHAPTER_FLOOR
+    ]
     structure_result = _audit_chapter_structure(chapters, chapter_structure)
     ok = (overall >= threshold and min_cov >= _AUDIT_CHAPTER_FLOOR
           and structure_result["ok"])
@@ -22489,17 +22522,26 @@ def run_conversion_audit(
         f'- 生成时间: {datetime.now().isoformat(timespec="seconds")}',
         f'- 阈值: 全书覆盖率 ≥ {threshold * 100:.1f}%；单章下限 {_AUDIT_CHAPTER_FLOOR * 100:.0f}%',
         f'- 全书覆盖率: {overall * 100:.3f}%',
+        f'- 最低单章覆盖率: {min_cov * 100:.3f}%',
         f'- 策略豁免 token 数（许可证/目录区域）: {total_whitelisted}',
         f'- 目录结构: {structure_result["parts"]} 个父级分部；'
         f'重复叶子标题 {len(structure_result["duplicate_chapter_titles"])} 组',
         f'- 结构结论: {"✅ 通过" if structure_result["ok"] else "❌ 未通过"}',
         f'- 结论: {"✅ 通过" if ok else "❌ 未通过"}',
         '',
+    ]
+    if below_floor:
+        report.append(
+            '- ❌ 低于单章下限: ' + '、'.join(
+                f"{x['chapter']} {x['coverage'] * 100:.3f}%"
+                for x in below_floor))
+        report.append('')
+    report.extend([
         '## 逐章覆盖率',
         '',
         '| 章 | 源文档数 | oracle tokens | 缺失 | 覆盖率 |',
         '| --- | ---: | ---: | ---: | ---: |',
-    ]
+    ])
     for ch_id, r in chapter_results.items():
         report.append(
             f"| {ch_id} | {r['sources']} | {r['oracle_tokens']} | "
@@ -22553,6 +22595,8 @@ def run_conversion_audit(
     return {
         'ok': ok,
         'overall': overall,
+        'min_coverage': min_cov,
+        'below_floor': below_floor,
         'chapter_results': chapter_results,
         'missing_spans': missing_spans[:_AUDIT_MAX_MISSING_SPANS],
         'structure': structure_result,
@@ -52451,7 +52495,9 @@ _SRC_SUBMODULES = {
                         "_is_common_word_variant",
                         # Round 134: 名称统一 pass（配置 / LLM 候选裁决 / 全文应用）
                         "_load_name_unification_cfg", "_vet_name_drift_candidates",
-                        "_apply_name_unification_pass"],
+                        "_apply_name_unification_pass",
+                        # Round 173: 兜底块祖先覆盖判定
+                        "_fallback_already_represented"],
     "src.splitters": ["EpubSplitter", "TextSplitter", "MdSplitter",
                       "_splitter_log_info", "_splitter_log_ok", "_splitter_log_warn", "_splitter_log_err",
                       "_normalize_chapter_title", "_normalize_scores",

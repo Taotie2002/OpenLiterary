@@ -1980,8 +1980,18 @@ def split_input_to_chapters(
     splitter.chapters = splitter.split()
     _audit = getattr(splitter, "audit_result", None) or {}
     if _audit and _audit.get("ok") is False:
+        _detail = ""
+        _below = _audit.get("below_floor") or []
+        if _below:
+            _detail = "；低于单章下限: " + "、".join(
+                f"{x['chapter']} {x['coverage'] * 100:.3f}%"
+                for x in _below)
+        _structure = _audit.get("structure") or {}
+        if _structure and not _structure.get("ok", True):
+            _detail += "；目录结构不完整"
         _splitter_log_err(
-            f"转换完整性审计未通过（覆盖率 {_audit.get('overall', 0.0) * 100:.3f}%），"
+            f"转换完整性审计未通过（覆盖率 {_audit.get('overall', 0.0) * 100:.3f}%"
+            f"{_detail}），"
             f"已中止；报告: {_audit.get('report_path')}")
         sys.exit(1)
     generated = splitter.write_files()
