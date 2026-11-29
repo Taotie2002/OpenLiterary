@@ -36,7 +36,7 @@ class TestClassifyWithRealExceptions:
         exc = TypeSafeAuthenticationError(401, {"error": "invalid api key"}, _headers(), "invalid api key")
         out = _classify_backend_error(exc)
         assert out["category"] == "auth"
-        assert "check MOARK_API_KEY" in out["action"]
+        assert "check SYSTEM_ONE_API_KEY" in out["action"]
         assert "invalid api key" in out["msg"]
 
     def test_rate_limit_error_maps_to_rate_limit(self):

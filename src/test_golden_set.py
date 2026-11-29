@@ -345,7 +345,7 @@ def summarize_golden_results(results: List[Dict[str, Any]]) -> Dict[str, Any]:
     """Round 118 P2-7: 聚合单轮 golden 结果, 按 verdict 来源分组统计.
 
     calibrated_ratio = confidence_source=="jev" 的有效样本占比。降级环境
-    （无 TYPESAFE_API_KEY / 后端 fallback）的高通过率不得作为 A/B 结论或门禁依据。
+    （无 SYSTEM_ONE_API_KEY / 后端 fallback）的高通过率不得作为 A/B 结论或门禁依据。
     """
     valid = [r for r in results if "error" not in r]
     total = len(results)

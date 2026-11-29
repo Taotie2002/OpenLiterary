@@ -119,10 +119,10 @@ class TestJevProxyNormalization:
         from src.judges.typesafe_backend import JevBackend
 
         with patch.dict("os.environ", {}, clear=True):
-            # Round 145: explicit empty string disables config/env fallback;
-            # None now means "resolve from config / MOARK_API_KEY".
+            # Explicit empty string disables config/env fallback; None resolves
+            # from config / SYSTEM_ONE_API_KEY (legacy names remain compatible).
             backend = JevBackend(api_key="")
-            with pytest.raises(RuntimeError, match="MOARK_API_KEY"):
+            with pytest.raises(RuntimeError, match="SYSTEM_ONE_API_KEY"):
                 backend._ensure_client()
 
     def test_monolith_and_scattered_match(self):

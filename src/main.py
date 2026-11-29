@@ -444,7 +444,7 @@ def main():
     parser.add_argument("--min-chapter-size", type=int, default=1000,
                         help="split 命令：短于此字数的章节会被合并到下一章（默认 1000）")
     parser.add_argument("--apply", action="store_true",
-                        help="consistency / notes-normalize / proofread / book-repair / reference-notes / reference-repair：执行自动修正；book-repair 只做有 source/raw/literary 证据的确定性修复")
+                        help="consistency / notes-normalize / proofread / book-repair / reference-notes / reference-repair：执行自动修正；book-repair 只做有 source/raw/literary 证据的确定性修复；reference-repair 不带 --apply 时仍调用确认模型，但不写 Decision DB")
     parser.add_argument("--safe-only", action="store_true",
                         help="pending-reconcile --apply：只消费 satisfied / 已 DIRTY 的 covered，outstanding 一律保留且不触发 DIRTY")
     parser.add_argument("--locked-target-only", action="store_true",

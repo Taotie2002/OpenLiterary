@@ -4,8 +4,8 @@
 #
 # 事实源与覆盖顺序：
 #   1. 本文件是持久配置的唯一事实源。
-#   2. api_key 使用 ${ENV} 占位符；值优先从项目根 .env 读取，shell 同名
-#      变量只在 .env 缺项时兜底。
+#   2. api_key 使用按角色命名的 ${ENV} 占位符；角色与 provider/model 解耦。
+#      值优先从项目根 .env 读取，shell 兜底；旧密钥名保留兼容映射。
 #   3. SAGATRANS__<PATH> 可临时覆盖嵌套键；__ 表示层级分隔符，仅用于
 #      CI、排障和一次性实验，不作为日常配置。
 #   4. 不要把真实密钥写入本文件或提交到 Git。
@@ -28,19 +28,20 @@
 
 # ── 模型角色（唯一模型定义处） ─────────────────────────────────────
 # 每个角色只定义连接与模型名；temperature、max_tokens、effort 等均在
-# task_routing 按任务覆盖。
+# task_routing 按任务覆盖。api_key 变量名属于角色凭据槽位，与实际
+# provider/model 无关；所有角色也可以指向同一个 LLM。
 models:
   literal_translator:
     api_base: https://token.ai-hf.cn/v1
-    api_key: ${QWEN_API_KEY}
+    api_key: ${LITERAL_TRANSLATOR_API_KEY}
     model_name: Qwen3.8-Flash-Next-SS
-    # Qwen 路由持续 5xx 时，本进程单向切到可用的 DeepSeek 角色；不改变
-    # 配置文件里的主力定义，重启后自动再试 Qwen。
+    # 当前默认模型为 Qwen；provider/model 可任意替换。该角色持续 5xx 时，
+    # 本进程单向切到 secondary，不改变配置文件里的主力定义。
     fallback_role: secondary
 
   primary:
     api_base: https://api.minimax.cn/v1
-    api_key: ${MINIMAX_API_KEY}
+    api_key: ${PRIMARY_API_KEY}
     model_name: MiniMax-M3.1-Flash
     # 配额/持续限流耗尽时，primary 角色在进程内单向降级到该角色。
     # 降级不会自动回切；重启进程后恢复 primary。
@@ -48,7 +49,7 @@ models:
 
   secondary:
     api_base: https://token.ai-hf.cn/v1
-    api_key: ${DEEPSEEK_API_KEY}
+    api_key: ${SECONDARY_API_KEY}
     model_name: Deepseek-V4.1-Flash-1017-SS
 
 # ── 全局后端与 HTTP 传输 ───────────────────────────────────────────
@@ -536,12 +537,13 @@ style_guide:
     - 666
 
 # ── System One 判断后端 ────────────────────────────────────────────
-# 段名和 JevBackend 类名是历史兼容名；现役 provider 为 MoArk d3-flash。
-# API key 只从 .env 的 MOARK_API_KEY 读取。
+# 段名和 JevBackend 类名是历史兼容名；默认 provider/model 为 MoArk d3-flash，
+# 但 api_base/model_name 可任意替换。密钥从 .env 的 SYSTEM_ONE_API_KEY 读取，
+# 旧 MOARK_API_KEY / TYPESAFE_API_KEY 仅作兼容回退。
 typesafe:
   enabled: true
   api_base: https://api.moark.com      # SDK 会拼接 /v1/systemone
-  api_key: ${MOARK_API_KEY}
+  api_key: ${SYSTEM_ONE_API_KEY}
   model_name: d3-flash                 # d3-turbo 仅作历史对照，当前无自动 A/B 实现
   max_questions_per_batch: 64
   # Round 162: 实体问题路由。hybrid = 已在润色稿确定出现的实体本地判过，

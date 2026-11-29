@@ -17,7 +17,7 @@ SagaTrans 把长篇小说翻译实现为一条**有状态、可审计、可回�
 
 项目目标是“**零人工值守下的高质量候选稿**”，不是“无人值守的文学定稿”。代码负责守住事实、证据、状态和交付不变量；文学判断仍需要读者。
 
-当前版本：**Round 170**。Python 3.10+，CI 覆盖 3.10 与 3.13；Round 170 双解释器全量回归为 `2700 passed, 10 skipped`。
+当前版本：**Round 172**。Python 3.10+，CI 覆盖 3.10 与 3.13；Round 172 双解释器全量回归为 `2732 passed, 10 skipped`。
 
 ---
 
@@ -34,7 +34,8 @@ python3 -m pip install -r requirements.txt
 python3 -m pip install pytest
 
 cp .env.example .env
-# 编辑 .env，填写 QWEN_API_KEY / DEEPSEEK_API_KEY / MINIMAX_API_KEY / MOARK_API_KEY
+# 编辑 .env，填写 LITERAL_TRANSLATOR_API_KEY / PRIMARY_API_KEY /
+# SECONDARY_API_KEY / SYSTEM_ONE_API_KEY；四个角色可共用同一 LLM/key。
 
 ./scripts/translate_book.sh book.epub
 ```
@@ -92,14 +93,16 @@ SagaTrans 的回答是：**把翻译当作编译，把一致性当作事实数�
 
 ### 模型分工
 
-默认角色如下；模型名可在 `config.yaml` 替换，角色契约不变。
+默认角色如下；模型名、`api_base` 和密钥值均可替换，角色契约不变。密钥变量按角色命名，不绑定模型厂商；多个角色可以指向同一个 LLM，甚至填同一个 key。
 
-| 角色 | 默认后端 | 职责 |
-| --- | --- | --- |
-| `literal_translator` | Qwen | 直译、典故/实体召回、轻量分类、判断层 L2 复核 |
-| `secondary` | DeepSeek | 文学润色、考据确认、旧 critic 路径、深读抽取/合并 |
-| `primary` | MiniMax | 最终 LLM 裁决、风格剖面、成书审读、困难片段直译、救稿/双稿 |
-| System One | MoArk `d3-flash` | 校准概率裁决；`jev` 是保留的兼容标签 |
+| 角色 | 密钥变量 | 默认后端 | 职责 |
+| --- | --- | --- | --- |
+| `literal_translator` | `LITERAL_TRANSLATOR_API_KEY` | Qwen | 直译、典故/实体召回、轻量分类、判断层 L2 复核 |
+| `secondary` | `SECONDARY_API_KEY` | DeepSeek | 文学润色、考据确认、旧 critic 路径、深读抽取/合并 |
+| `primary` | `PRIMARY_API_KEY` | MiniMax | 最终 LLM 裁决、风格剖面、成书审读、困难片段直译、救稿/双稿 |
+| System One | `SYSTEM_ONE_API_KEY` | MoArk `d3-flash` | 校准概率裁决；`jev` 是保留的兼容标签 |
+
+“默认后端”只是当前 `config.yaml` 的出厂取值，不是代码约束。替换 provider/model 时只需修改对应角色的 `api_base`、`model_name` 与密钥值。
 
 `confidence_source=jev` / `_backend_path=jev` 表示裁决来自校准 System One；`legacy`、`openai_compat`、`mock` 不得冒充校准结果。
 
@@ -230,7 +233,7 @@ preflight → split/EPUB → profile → init → pipeline → rescue
 
 `reference-notes` 的 `_quality_score` 只用于排序，不作为硬淘汰；机械不可交付项才跳过。`footnote_policy` 必须与成书制式一致：当前生产书使用 `markdown_footnote`；非脚注策略下 `reference-notes` 返回 `skipped_by_policy`，gate ⑱ 会对“inline 却出现脚注定义”判红。`max_notes` 固定为 400，gate 不信任报告自报值。
 
-### 4.8 交付门禁：十八项 fail-closed 不变量
+### 4.8 交付门禁：gate（①–⑱ fail-closed）十八项不变量
 
 1. **状态机**：全部 chunk `COMPLETED`，无 DIRTY/PF/FAILED/在途残留。
 2. **产物数量**：每章 final 数等于 DB 任务数，且无不应存在的 backup。
@@ -246,10 +249,10 @@ preflight → split/EPUB → profile → init → pipeline → rescue
 12. **全书链接**：manifest 的 source/chunk/final/merged 哈希与顺序一致；运行日志封存前缀有效。
 13. **回溯队列**：无未解释 outstanding/blocked/orphan pending。
 14. **用量账本**：任务内带 `logical_call_id` 的 critic 报告必须有同源 provider token 记录。
-15. **工作队列源文**：按当前 `input/chXX.md` 重切分后逐块核对 DB 的 `text_content/source_sha256`。
-16. **风格剖面新鲜度**：`book_profile.generation.inputs.chapters` 必须匹配当前全书每章哈希。
-17. **决策源文出处**：Decision DB 的每个非空 `source_key` 必须仍能在当前书源观察到。
-18. **考据注**：脚注制式与 `footnote_policy` 一致；全量重算 `eligible_unique / covered_unique / uncovered_unique`；`not_found > 0` 或任一合格决策未覆盖判红；evidence 必须逐条在成稿中找到“译名 + 同 note_id 标记 + 非空定义”。
+15. **⑮ 工作队列源文**：按当前 `input/chXX.md` 重切分后逐块核对 DB 的 `text_content/source_sha256`。
+16. **⑯ 风格剖面新鲜度**：`book_profile.generation.inputs.chapters` 必须匹配当前全书每章哈希。
+17. **⑰ 决策源文出处**：Decision DB 的每个非空 `source_key` 必须仍能在当前书源观察到。
+18. **⑱ 考据注**：脚注制式与 `footnote_policy` 一致；全量重算 `eligible_unique / covered_unique / uncovered_unique`；`not_found > 0` 或任一合格决策未覆盖判红；evidence 必须逐条在成稿中找到“译名 + 同 note_id 标记 + 非空定义”。
 
 gate 全绿证明交付不变量成立，不证明文学质量、脚注密度或叙述声音已经达到出版标准。
 
@@ -346,14 +349,20 @@ SagaTrans/
 
 ```bash
 cp .env.example .env
-# QWEN_API_KEY / DEEPSEEK_API_KEY / MINIMAX_API_KEY / MOARK_API_KEY
+# LITERAL_TRANSLATOR_API_KEY / PRIMARY_API_KEY /
+# SECONDARY_API_KEY / SYSTEM_ONE_API_KEY
 ```
 
-`config.yaml` 只保存 `${ENV_NAME}` 占位符。`src/config.py` 启动时读取项目根 `.env` 到内存并展开占位符，不会把密钥导出到 `os.environ`。加载顺序：
+密钥变量属于角色凭据槽位，不代表必须使用某个厂商。若四个角色都指向同一 LLM，可以给四个变量填同一个值，也可以让多个角色的 `api_key` 共用同一个 `${ROLE_API_KEY}` 占位符。
 
-1. `config.yaml` 持久配置；
-2. 项目根 `.env` 展开 `${...}`；shell 同名变量只在 `.env` 缺项时兜底；
-3. `.env` 中的 `SAGATRANS__<PATH>` 覆盖，随后真实环境变量覆盖。
+`config.yaml` 只保存 `${ENV_NAME}` 占位符。`src/config.py` 启动时读取项目根 `.env` 到内存并展开占位符，不会把密钥导出到 `os.environ`。密钥解析顺序：
+
+1. `.env` 中的规范角色名；
+2. shell 中的规范角色名；
+3. `.env` 中的旧名；
+4. shell 中的旧名；仍未解析时在实际调用该角色的客户端或 preflight 处 fail-closed。
+
+兼容旧名：`QWEN_API_KEY` → `LITERAL_TRANSLATOR_API_KEY`、`MINIMAX_API_KEY` → `PRIMARY_API_KEY`、`DEEPSEEK_API_KEY` → `SECONDARY_API_KEY`、`MOARK_API_KEY` / `TYPESAFE_API_KEY` → `SYSTEM_ONE_API_KEY`。旧 `.env` 无需立即迁移；新名称始终优先。
 
 `SAGATRANS__...` 仅用于 CI、排障和一次性实验，不是日常配置方式：
 
@@ -363,7 +372,7 @@ SAGATRANS__MODELS__PRIMARY__API_BASE=https://api.example.com/v1 \
 python3 -m src.main pipeline --chapter ch01
 ```
 
-不要把 key 写进 `config.yaml`、README 或测试 fixture。旧 `TYPESAFE_API_KEY` 仅保留兼容；现役判断后端使用 `MOARK_API_KEY`。
+不要把 key 写进 `config.yaml`、README 或测试 fixture。未解析的 `${...}` 不会被当作 Bearer token 发往上游；错误信息只报告角色和变量名，不输出密钥值。
 
 ### 7.2 主要配置段
 
@@ -379,7 +388,7 @@ python3 -m src.main pipeline --chapter ch01
 | `decision_engine` | 决策回溯触发条件、scope、队列与预算 |
 | `critic_thresholds` / `typesafe_thresholds` | critic 与校准 verdict 门槛 |
 | `style_guide` | 无 profile 时的中性风格基线 |
-| `typesafe` | MoArk `d3-flash` 连接、批大小、timeout 与实体问题路由 |
+| `typesafe` | System One 连接（默认 MoArk `d3-flash`）、批大小、timeout 与实体问题路由 |
 | `gate` | `book_link_required` 等交付证据开关 |
 | `book` / `verse` | 成书标题/章节制式与韵文对齐参数 |
 
@@ -390,7 +399,7 @@ python3 -m src.main pipeline --chapter ch01
 - 支持 Python 3.10+；CI 固定测试 3.10 与 3.13。
 - `requirements-core.txt` 显式声明 `typesafe-sdk==0.7.1`、`httpx2>=2.0.0,<3` 与 `PySocks>=1.7.1`。
 - 一键脚本按 `SAGATRANS_PYTHON` → 项目 `.venv/bin/python` → `PATH` 的 `python3` 顺序选择解释器。
-- preflight 检查 Python 版本、`yaml/requests/psutil/json_repair`；检测到 SOCKS 代理时必须安装 `PySocks`；非 dry-run/非 merge-only 还检查 `typesafe_sdk`、`httpx2` 和可解析的 `MOARK_API_KEY`。
+- preflight 检查 Python 版本、`yaml/requests/psutil/json_repair`；检测到 SOCKS 代理时必须安装 `PySocks`；非 dry-run/非 merge-only 还检查 `typesafe_sdk`、`httpx2` 与全部启用角色的可解析密钥（四个规范变量，旧名兼容）。
 - 报错 `Missing dependencies for SOCKS support.` 表示本地解释器缺 `PySocks`，不是上游 LLM 故障。DNS 受限时优先 `socks5h://`。
 
 ### 7.4 运行与锁环境变量
@@ -475,7 +484,7 @@ python3 scripts/build_epub.py --md "output/<书名>.md" --out output/book.epub
 | --- | --- |
 | `pipeline --chapter chXX` | 跑一章的翻译/润色/审计/裁决/回溯闭环 |
 | `pipeline --fix-from-review` | 读取 `review_dirty.json`，二次校验锚句后定向重跑 P0 chunk |
-| `init --chapter chXX [--force]` | 切 chunk、写 workflow DB、绑定 `source_sha256`；源文变化会重置同 ID 旧任务 |
+| `init --chapter chXX [--force]` | 切 chunk、写 workflow DB、绑定 `source_sha256`；源文一旦变化，同 ID 旧任务会重置；旧 COMPLETED 的 final 也会被作废 |
 | `split --input ...` | EPUB/TXT/MD 切章，生成 `input/chXX.md` 与转换审计 |
 | `rescue [--chapter chXX / --all] [--apply]` | 扫描 PF/FAILED/DIRTY/fallback final；默认只读 |
 | `requeue --chapter chXX [--chunks ...] [--from-ledger] [--force]` | 将指定 PF 块放回 DIRTY；消耗 `pf_requeue_max` 预算 |
@@ -506,7 +515,7 @@ python3 scripts/build_epub.py --md "output/<书名>.md" --out output/book.epub
 | `setup-payoff-audit [--llm --l2 --apply]` | 伏笔候选审计；仅 `--apply` 提升已验证配对 |
 | `drift-audit` | 章级语域/句长漂移诊断 |
 | `query-gold-set` | 生成/维护图谱检索评测集 |
-| `reference-repair [--chapter chXX / --all] [--apply]` | 从真实 recall 制品只重跑考据确认 |
+| `reference-repair [--chapter chXX / --all] [--apply]` | 从真实 recall 制品只重跑考据确认；不带 `--apply` 仍调用确认模型，区别是不写 Decision DB |
 
 #### 成书与交付
 
@@ -628,7 +637,7 @@ python3 -m src.main usage-reconcile --require-critic \
 
 ## 11. 生产基线
 
-### Round 170 · 《一九八四》
+### Round 170 生产运行 · 《一九八四》（Round 172 复验）
 
 - 23 章（3 个 Part：8 / 9 / 6 章）、387 个 chunk；
 - `387/387 COMPLETED`，missing 0、orphan 0、`final_backup=0`；
@@ -637,9 +646,9 @@ python3 -m src.main usage-reconcile --require-critic \
 - 用量账本：critic 覆盖 387/387，provider_calls=2581，warnings=0；
 - 考据注：164 条 `RETAIN_AND_ANNOTATE` → 132 个机械可交付唯一译名；累计 inserted=90 / existing=42；normalize+verify 后 `verified / existing=132 / not_found=0`；132/132 evidence 有效；
 - gate 十八项全绿：⑱ `selected=132 / existing=132 / evidence_checked=132`，`eligible=132 / covered=132 / uncovered=0`；
-- 双解释器全量回归：Python 3.10 与 3.13 均 `2700 passed, 10 skipped`。
+- 双解释器全量回归（Round 172 当前状态）：Python 3.10 与 3.13 均 `2732 passed, 10 skipped`。
 
-历史基线：《沙丘》953 chunk 重放用于验证大规模分片与注记链路；《化身博士》95 chunk 用于验证 Round 164 交付证据链。两者不替代当前 Round 170 基线。
+历史基线：《沙丘》953 chunk 重放用于验证大规模分片与注记链路；《化身博士》95 chunk 用于验证 Round 164 交付证据链。两者不替代当前生产基线。
 
 ---
 

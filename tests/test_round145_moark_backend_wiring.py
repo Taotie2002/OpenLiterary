@@ -1,4 +1,4 @@
-"""Round 145: MoArk d3 backend wiring (api_base / key / model priority)."""
+"""Round 145/171: System One backend wiring and role-scoped key priority."""
 from __future__ import annotations
 
 import os
@@ -68,21 +68,44 @@ class TestJevBackendWiring:
             assert backend.api_base == "https://api.moark.com"
             assert backend.max_questions_per_batch == 32
 
-    def test_config_wins_over_legacy_typesafe_env(self):
-        # The machine may still export the expired Jev key as TYPESAFE_API_KEY.
+    def test_config_wins_over_env_keys(self):
+        # Config-resolved credentials always win over direct environment fallback.
         with patch("src.judges.typesafe_backend._load_typesafe_config", return_value=_cfg(api_key="moark-config")), \
-             patch.dict(os.environ, {"TYPESAFE_API_KEY": "expired-jev", "MOARK_API_KEY": "moark-env"}, clear=True):
+             patch.dict(os.environ, {
+                 "SYSTEM_ONE_API_KEY": "canonical-env",
+                 "MOARK_API_KEY": "legacy-moark",
+                 "TYPESAFE_API_KEY": "legacy-typesafe",
+             }, clear=True):
             backend = JevBackend()
             assert backend.api_key == "moark-config"
 
-    def test_moark_env_fallback_when_config_key_empty(self):
+    def test_canonical_env_fallback_when_config_key_empty(self):
         with patch("src.judges.typesafe_backend._load_typesafe_config", return_value=_cfg(api_key="")), \
-             patch.dict(os.environ, {"TYPESAFE_API_KEY": "expired-jev", "MOARK_API_KEY": "moark-env"}, clear=True):
+             patch.dict(os.environ, {
+                 "SYSTEM_ONE_API_KEY": "canonical-env",
+                 "MOARK_API_KEY": "legacy-moark",
+                 "TYPESAFE_API_KEY": "legacy-typesafe",
+             }, clear=True):
             backend = JevBackend()
-            assert backend.api_key == "moark-env"
+            assert backend.api_key == "canonical-env"
+
+    def test_moark_env_beats_typesafe_legacy_env(self):
+        with patch("src.judges.typesafe_backend._load_typesafe_config", return_value=_cfg(api_key="")), \
+             patch.dict(os.environ, {
+                 "MOARK_API_KEY": "legacy-moark",
+                 "TYPESAFE_API_KEY": "legacy-typesafe",
+             }, clear=True):
+            backend = JevBackend()
+            assert backend.api_key == "legacy-moark"
+
+    def test_typesafe_legacy_env_is_last_fallback(self):
+        with patch("src.judges.typesafe_backend._load_typesafe_config", return_value=_cfg(api_key="")), \
+             patch.dict(os.environ, {"TYPESAFE_API_KEY": "legacy-typesafe"}, clear=True):
+            backend = JevBackend()
+            assert backend.api_key == "legacy-typesafe"
 
     def test_unresolved_placeholder_is_not_a_key(self):
-        with patch("src.judges.typesafe_backend._load_typesafe_config", return_value=_cfg(api_key="${MOARK_API_KEY}")), \
+        with patch("src.judges.typesafe_backend._load_typesafe_config", return_value=_cfg(api_key="${SYSTEM_ONE_API_KEY}")), \
              patch.dict(os.environ, {}, clear=True):
             backend = JevBackend()
             assert backend.api_key == ""

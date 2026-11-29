@@ -5,10 +5,34 @@
 CI/临时覆盖通道，但不是运行本项目所必需的。
 """
 import json
+import logging
 import os
 from pathlib import Path
 from typing import Any, Dict, Optional
 import yaml
+
+
+logger = logging.getLogger(__name__)
+
+
+# Role-scoped API keys.  A role may point at any provider/model (including the
+# same LLM as another role); the environment variable names therefore describe
+# the credential slot, not a vendor.  Legacy names remain accepted during the
+# compatibility window and are resolved only when the canonical name is absent.
+API_KEY_ENV_ALIASES: Dict[str, tuple] = {
+    "LITERAL_TRANSLATOR_API_KEY": ("QWEN_API_KEY",),
+    "PRIMARY_API_KEY": ("MINIMAX_API_KEY",),
+    "SECONDARY_API_KEY": ("DEEPSEEK_API_KEY",),
+    "SYSTEM_ONE_API_KEY": ("MOARK_API_KEY", "TYPESAFE_API_KEY"),
+}
+
+ROLE_API_KEY_ENV: Dict[str, str] = {
+    "literal_translator": "LITERAL_TRANSLATOR_API_KEY",
+    "primary": "PRIMARY_API_KEY",
+    "secondary": "SECONDARY_API_KEY",
+    "system_one": "SYSTEM_ONE_API_KEY",
+    "typesafe": "SYSTEM_ONE_API_KEY",
+}
 
 def _read_dotenv(env_path: 'Path') -> Dict[str, str]:
     """读取 .env 到内存字典，不修改 ``os.environ``。
@@ -59,17 +83,51 @@ def effort_provider_of(model_name: str, api_base: str = "") -> Optional[str]:
     return None
 
 
+def api_key_env_names(role: str) -> tuple:
+    """Return the canonical env name followed by compatibility aliases."""
+    role_key = str(role or "").strip()
+    canonical = ROLE_API_KEY_ENV.get(role_key)
+    if not canonical:
+        safe_role = role_key.upper().replace("-", "_")
+        canonical = f"{safe_role}_API_KEY" if safe_role else "API_KEY"
+    return (canonical,) + tuple(API_KEY_ENV_ALIASES.get(canonical, ()))
+
+
+def api_key_env_hint(role: str) -> str:
+    """Human-readable canonical key name plus legacy aliases."""
+    names = api_key_env_names(role)
+    if len(names) == 1:
+        return names[0]
+    return f"{names[0]}（兼容旧名 {' / '.join(names[1:])}）"
+
+
+def is_unresolved_api_key(value: Any) -> bool:
+    """True for empty values and unresolved ``${ENV}`` placeholders."""
+    text = str(value or "").strip()
+    return not text or (text.startswith("${") and text.endswith("}"))
+
+
 class Config:
     """配置单例，惰性加载"""
     _instance: Optional['Config'] = None
     _data: Dict[str, Any] = {}
     _dotenv_values: Dict[str, str] = {}
     _book_thresh_cache: Dict[str, Any] = {}
+    _legacy_env_warned: set = set()
 
     def __new__(cls):
         if cls._instance is None:
             cls._instance = super().__new__(cls)
         return cls._instance
+
+    @staticmethod
+    def api_key_env_hint(role: str) -> str:
+        """Canonical role key hint exposed on the config object for snapshots."""
+        return api_key_env_hint(role)
+
+    @staticmethod
+    def is_unresolved_api_key(value: Any) -> bool:
+        return is_unresolved_api_key(value)
 
     def __init__(self):
         if not self._data:
@@ -96,7 +154,7 @@ class Config:
         else:
             self._data = {}
 
-        # 2.5 展开 ${ENV} 占位符（config.yaml 中 api_key: ${DEEPSEEK_API_KEY} 等）
+        # 2.5 展开 ${ENV} 占位符（config.yaml 中 api_key: ${PRIMARY_API_KEY} 等）
         self._data = self._expand_env_vars(self._data, self._dotenv_values)
 
         if not self._data:
@@ -146,11 +204,42 @@ class Config:
         return val
 
     @staticmethod
+    def _resolve_env_value(name: str, dotenv_values: Dict[str, str]) -> Optional[str]:
+        """Resolve an env placeholder with canonical role keys taking priority.
+
+        API-key placeholders accept ``API_KEY_ENV_ALIASES``.  The precedence is
+        intentionally canonical-dotenv > canonical-shell > legacy-dotenv >
+        legacy-shell: a stale legacy value in ``.env`` must not defeat an
+        explicitly exported canonical value during migration.
+
+        Non-key placeholders keep the historical dotenv > shell behaviour.
+        Only variable names are logged; values are never emitted.
+        """
+        candidates = (name,) + tuple(API_KEY_ENV_ALIASES.get(name, ()))
+        for candidate in candidates:
+            for mapping in (dotenv_values, os.environ):
+                raw = mapping.get(candidate)
+                if raw is None or not str(raw).strip():
+                    continue
+                if candidate != name:
+                    cache_key = f"{name}<-{candidate}"
+                    if cache_key not in Config._legacy_env_warned:
+                        Config._legacy_env_warned.add(cache_key)
+                        logger.warning(
+                            "环境变量使用旧密钥名 %s；建议迁移到 %s（旧名仍兼容）",
+                            candidate,
+                            name,
+                        )
+                return str(raw)
+        return None
+
+    @staticmethod
     def _expand_env_vars(node: Any, dotenv_values: Optional[Dict[str, str]] = None) -> Any:
         """递归展开配置值中的 ${ENV} 占位符。
 
-        优先使用当前 ``.env`` 字典，其次才使用进程环境变量；未设置的
-        变量保留原样字符串，便于暴露配置错误而非静默变成空值。
+        角色密钥优先使用规范名，再按 ``API_KEY_ENV_ALIASES`` 回退旧名；
+        同一候选名仍然 ``.env`` 优先、进程环境变量兜底。未设置的变量保留
+        原样字符串，便于客户端/preflight 在真正需要该凭据时 fail-closed。
         """
         import re
         values = dotenv_values or {}
@@ -162,9 +251,8 @@ class Config:
         if isinstance(node, str):
             def _sub(m: "re.Match") -> str:
                 name = m.group(1)
-                if values.get(name):
-                    return values[name]
-                return os.environ.get(name, m.group(0))
+                resolved = Config._resolve_env_value(name, values)
+                return resolved if resolved is not None else m.group(0)
 
             return re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", _sub, node)
         return node

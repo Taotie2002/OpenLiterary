@@ -77,6 +77,25 @@ if not logger.handlers:
     logger.addHandler(_h)
 
 
+# Module-level mirrors of src/config.py's effort table.  Keeping them in the
+# snapshot lets the src.config shim serve function-local imports even when the
+# real package is unavailable (explicit builtin/audit mode).  Unknown providers
+# deliberately remain unvalidated, matching Config.resolve_task_model().
+EFFORT_LEVELS_BY_PROVIDER: Dict[str, tuple] = {
+    "minimax": ("low", "medium", "high", "xhigh", "max"),
+    "deepseek": ("none", "low", "high", "xhigh", "max"),
+    "qwen": ("none", "low", "medium", "xhigh"),
+}
+
+
+def effort_provider_of(model_name: str, api_base: str = "") -> Optional[str]:
+    target = f"{model_name or ''} {api_base or ''}".lower()
+    for provider in EFFORT_LEVELS_BY_PROVIDER:
+        if provider in target:
+            return provider
+    return None
+
+
 # 第三方依赖（用 try/except 包装，避免硬依赖）
 # ────────────────────────────────────────────────────────────────────
 try:
@@ -115,6 +134,10 @@ def print_banner():
 
 
 # P4-9: 配置加载适配层（向后兼容旧版 _config 全局）
+class ConfigBootstrapError(RuntimeError):
+    """Import-time configuration failure that must not terminate the host."""
+
+
 _config = None
 _config_source = "builtin"
 _config_load_error = None
@@ -151,11 +174,13 @@ if _config is None:
         print(f"[ERROR] 外部配置加载失败（source={_config_source}）: "
               f"{_config_load_error}", file=sys.stderr)
     if _strict_config or not _allow_builtin:
-        print("[ERROR] 未加载到真实配置；拒绝用 builtin-mock 跑生产。"
-              "仓库模式请从项目根运行并确保 src.config 可导入；"
-              "仅审计/演示快照可显式设 SAGATRANS_ALLOW_BUILTIN=1。",
-              file=sys.stderr)
-        sys.exit(2)
+        _cfg_message = ("[ERROR] 未加载到真实配置；拒绝用 builtin-mock 跑生产。"
+                        "仓库模式请从项目根运行并确保 src.config 可导入；"
+                        "仅审计/演示快照可显式设 SAGATRANS_ALLOW_BUILTIN=1。")
+        if __name__ == "__main__":
+            print(_cfg_message, file=sys.stderr)
+            sys.exit(2)
+        raise ConfigBootstrapError(_cfg_message)
     print("[WARN] 已按 SAGATRANS_ALLOW_BUILTIN=1 使用内建 mock 配置；"
           "该模式不得作为翻译或交付依据。", file=sys.stderr)
 
@@ -808,7 +833,7 @@ class OpenAICompatibleAdapter(LLMAdapter):
             return "openai"
         # 其它按 host 分组
         from urllib.parse import urlparse
-        return urlparse(api_base).netloc
+        return urlparse(api_base).hostname or ""
 
     def generate(self, prompt: str, model_name: str, max_tokens: int = 2048, temperature: float = 0.3, **kwargs) -> str:
         effort = kwargs.pop("effort", None)
@@ -892,7 +917,7 @@ class OpenAICompatibleAdapter(LLMAdapter):
                 max_tokens=max_tokens,
                 temperature=temperature,
                 transport_attempt=transport_attempt,
-                extra={"api_base_host": urlparse(self.api_base).netloc},
+                extra={"api_base_host": urlparse(self.api_base).hostname or ""},
             )
 
         for attempt in range(self.max_retries):
@@ -1290,10 +1315,17 @@ def _build_single_client(role_cfg: Dict[str, Any], role: str = "") -> LLMAdapter
         client: LLMAdapter = MockLLMAdapter()
     elif backend in ("openai_api", "ollama", "nim", "mistral", "custom"):
         section = _config.openai_api if hasattr(_config, "openai_api") else {}
+        api_key = role_cfg.get("api_key") or section.get("api_key", "lm-studio")
+        if _config.is_unresolved_api_key(api_key):
+            role_label = str(role or "").strip() or "unknown"
+            raise RuntimeError(
+                f"角色 {role_label} 的 API key 未配置：请在 .env 设置 "
+                f"{_config.api_key_env_hint(role_label)}；config.yaml 中未解析的占位符不会用于请求"
+            )
         # P4-8: 优先读 role_cfg 内的 per-role 超时配置，回退全局 openai_api
         client = OpenAICompatibleAdapter(
             api_base=role_cfg.get("api_base") or section.get("api_base", "http://127.0.0.1:1234/v1"),
-            api_key=role_cfg.get("api_key") or section.get("api_key", "lm-studio"),
+            api_key=api_key,
             max_retries=role_cfg.get("max_retries", section.get("max_retries", 3)),
             retry_delay=role_cfg.get("retry_delay", section.get("retry_delay", 2.0)),
             request_timeout=role_cfg.get("request_timeout", section.get("request_timeout", 300)),
@@ -3612,6 +3644,7 @@ class ReferenceAgent:
         attempts: List[Dict[str, Any]],
         data: Optional[Dict[str, Any]],
         model_name: str,
+        diagnostics: Optional[Dict[str, Any]] = None,
     ) -> None:
         if not self._artifact_enabled():
             return
@@ -3631,6 +3664,8 @@ class ReferenceAgent:
             ),
             "data": data if data is not None else recall_data,
         }
+        if diagnostics:
+            payload["diagnostics"] = diagnostics
         self._atomic_json(confirm_path, payload)
         self._update_confirm_summary(chunk_id, status, attempts, model_name,
                                      recall_path, confirm_path)
@@ -3812,7 +3847,36 @@ Schema 如下：
             max_chars = int(cfg.get("max_recall_chars", 12000))
         except (TypeError, ValueError):
             max_chars = 12000
-        recall_json = json.dumps(recall_data, ensure_ascii=False, indent=2)[:max_chars]
+        # Compact JSON keeps the whole recall payload valid and leaves more room
+        # for actual candidates.  If it still exceeds the prompt budget, skip the
+        # LLM confirmation instead of slicing the JSON mid-object: the caller
+        # then keeps the untouched high-recall result (fail-open, no data loss).
+        recall_json = json.dumps(
+            recall_data, ensure_ascii=False, separators=(",", ":"))
+        if max_chars > 0 and len(recall_json) > max_chars:
+            refs = recall_data.get("references")
+            ents = recall_data.get("entities")
+            diagnostics = {
+                "truncated": False,
+                "skip_reason": "recall_json_exceeds_budget",
+                "recall_json_chars": len(recall_json),
+                "max_recall_chars": max_chars,
+                "reference_count": len(refs) if isinstance(refs, list) else 0,
+                "entity_count": len(ents) if isinstance(ents, list) else 0,
+            }
+            if persist:
+                self._persist_confirm_artifact(
+                    chunk_id, text_chunk, recall_data,
+                    status="skipped_recall_over_budget", attempts=[],
+                    data=recall_data, model_name=model_name,
+                    diagnostics=diagnostics,
+                )
+            print(
+                f"⚠️ [Reference Agent] {chunk_id} 召回 JSON {len(recall_json)} 字符"
+                f" > 预算 {max_chars}；保留完整召回并跳过二次确认（不截断 JSON）",
+                file=sys.stderr,
+            )
+            return None
         prompt = f"""你是资深文学考据复核员（第二意见）。另一位考据员已对片段做「高召回」初筛，你的任务是复核并定稿。
 
 【原文片段】
@@ -8840,7 +8904,7 @@ class TranslationPipeline:
                 lines.append("| Category | 次数 | 含义 / 建议动作 |\n")
                 lines.append("|---|---:|---|\n")
                 diag_desc = {
-                    "auth": "🔑 认证失败 — 检查 MOARK_API_KEY（旧 TYPESAFE_API_KEY 仅兼容）",
+                    "auth": "🔑 认证失败 — 检查 SYSTEM_ONE_API_KEY（旧 MOARK_API_KEY / TYPESAFE_API_KEY 仅兼容）",
                     "rate_limit": "🚦 速率限制 — 等待或升级配额",
                     "timeout": "⏱️ 超时 — 增加 timeout 或重试",
                     "network": "🌐 网络故障 — 检查 DNS / 防火墙 / 证书",
@@ -8856,7 +8920,7 @@ class TranslationPipeline:
                     lines.append(f"| {cat} | {n} | {desc} |\n")
                 # 健康度判断
                 if diag_counter.get("auth", 0) > 0:
-                    lines.append("\n- 🔴 **认证失败次数 > 0**：检查 .env 中的 MOARK_API_KEY 是否有效（旧 TYPESAFE_API_KEY 仅兼容）\n")
+                    lines.append("\n- 🔴 **认证失败次数 > 0**：检查 .env 中的 SYSTEM_ONE_API_KEY 是否有效（旧 MOARK_API_KEY / TYPESAFE_API_KEY 仅兼容）\n")
                 elif diag_counter.get("network", 0) > total_diag * 0.5:
                     lines.append("\n- 🔴 **网络失败占比 > 50%**：检查 DNS / 防火墙 / 证书（参考 Round 18 Jev 利用率）\n")
                 elif diag_counter.get("rate_limit", 0) > 0:
@@ -10626,6 +10690,26 @@ class TranslationPipeline:
             or latest_event.get("fingerprint")
             or ""
         )
+        if not previous:
+            # Legacy PF events predate the fingerprint field.  Treat the first
+            # observation as a baseline instead of a change: otherwise every
+            # upgraded project spends its bounded rearm budget immediately,
+            # even when no evidence changed at all.
+            append_rescue_event(self._rescue_project_root(), {
+                "chunk_id": chunk_id,
+                "chapter": str(task.get("chapter_id") or self.chapter_id),
+                "stage": str(task.get("state") or ""),
+                "failure_class": failure_class,
+                "reason": "legacy rescue event lacks evidence fingerprint; "
+                          "baseline recorded without consuming rearm budget",
+                "action": "evidence_baseline",
+                "result": "quarantined",
+                "evidence_fingerprint": current,
+            })
+            print(
+                f"🧭 [Rescue] {chunk_id} 旧事件无证据指纹 → 记录基线，不消耗重开预算"
+            )
+            return False
         if previous and previous == current:
             return False
 
@@ -13232,7 +13316,7 @@ def summarize_golden_results(results: List[Dict[str, Any]]) -> Dict[str, Any]:
     """Round 118 P2-7: 聚合单轮 golden 结果, 按 verdict 来源分组统计.
 
     calibrated_ratio = confidence_source=="jev" 的有效样本占比。降级环境
-    （无 TYPESAFE_API_KEY / 后端 fallback）的高通过率不得作为 A/B 结论或门禁依据。
+    （无 SYSTEM_ONE_API_KEY / 后端 fallback）的高通过率不得作为 A/B 结论或门禁依据。
     """
     valid = [r for r in results if "error" not in r]
     total = len(results)
@@ -14021,7 +14105,7 @@ def main():
     parser.add_argument("--min-chapter-size", type=int, default=1000,
                         help="split 命令：短于此字数的章节会被合并到下一章（默认 1000）")
     parser.add_argument("--apply", action="store_true",
-                        help="consistency / notes-normalize / proofread / book-repair / reference-notes / reference-repair：执行自动修正；book-repair 只做有 source/raw/literary 证据的确定性修复")
+                        help="consistency / notes-normalize / proofread / book-repair / reference-notes / reference-repair：执行自动修正；book-repair 只做有 source/raw/literary 证据的确定性修复；reference-repair 不带 --apply 时仍调用确认模型，但不写 Decision DB")
     parser.add_argument("--safe-only", action="store_true",
                         help="pending-reconcile --apply：只消费 satisfied / 已 DIRTY 的 covered，outstanding 一律保留且不触发 DIRTY")
     parser.add_argument("--locked-target-only", action="store_true",
@@ -19364,7 +19448,7 @@ def _classify_backend_error(exc: Exception) -> Dict[str, Any]:
             return {
                 "category": "auth",
                 "msg": str(exc),
-                "action": "check MOARK_API_KEY (legacy TYPESAFE_API_KEY)",
+                "action": "check SYSTEM_ONE_API_KEY (legacy MOARK_API_KEY / TYPESAFE_API_KEY)",
             }
         if isinstance(exc, TypeSafeRateLimitError):
             return {"category": "rate_limit", "msg": str(exc), "action": "wait or upgrade quota"}
@@ -20988,7 +21072,8 @@ def run_final_gate(
                 f"missing={_wf_counts.get('missing', 0)}, "
                 f"extra={_wf_counts.get('extra', 0)}, "
                 f"extra_chapters={_wf_details.get('extra_chapters') or []}; "
-                f"样例={_bad_ids}"
+                f"样例={_bad_ids}（若仅改动 chunker.soft_limit/hard_limit，"
+                "请重新 init 切分后再交付）"
             )
     except Exception as _wf_exc:
         stats["workflow_source"] = {"error": str(_wf_exc)}
@@ -21397,6 +21482,257 @@ def run_final_gate(
     if result["ok"]:
         print("  ✅ gate 全绿（可交付）")
     return result
+
+
+_SENT_RE = re.compile(r"[。！？!?]+")
+
+
+_LITERARY_RE = re.compile(r"[之乎矣焉其亦乃哉]")
+
+
+_DIALOGUE_RE = re.compile(r"[「『“\"]")
+
+
+_CHUNK_NUM_RE = re.compile(r"chunk(\d+)")
+
+
+def collect_chunk_texts(chapter_dir: Path) -> List[Tuple[str, str]]:
+    """收集章节下所有 *_final.json 的定稿文本, 按 chunk 序号升序返回。"""
+    found: List[Tuple[int, str, str]] = []
+    if not chapter_dir.exists():
+        return []
+    for path in chapter_dir.glob("*_final.json"):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        text = data.get("text") if isinstance(data, dict) else None
+        if not text or not isinstance(text, str):
+            continue
+        m = _CHUNK_NUM_RE.search(path.stem)
+        num = int(m.group(1)) if m else 0
+        chunk_id = path.stem[: m.start() + len(m.group(0))] if m else path.stem
+        found.append((num, chunk_id, text))
+    found.sort(key=lambda item: item[0])
+    return [(cid, text) for _n, cid, text in found]
+
+
+def chunk_style_metrics(text: str) -> Dict[str, float]:
+    """单 chunk 风格指标（确定性, 无 LLM）。"""
+    if not text:
+        return {
+            "avg_sentence_len": 0.0,
+            "cjk_ratio": 0.0,
+            "dialogue_ratio": 0.0,
+            "literary_density": 0.0,
+        }
+    sentences = [s for s in _SENT_RE.split(text) if s.strip()]
+    n_chars = len(text)
+    return {
+        "avg_sentence_len": n_chars / max(1, len(sentences)),
+        "cjk_ratio": round(compute_cjk_ratio(text), 4),
+        "dialogue_ratio": round(len(_DIALOGUE_RE.findall(text)) / max(1, len(sentences)), 4),
+        "literary_density": round(len(_LITERARY_RE.findall(text)) / max(1, n_chars) * 1000.0, 4),
+    }
+
+
+def _mean(values: List[float]) -> float:
+    return sum(values) / len(values) if values else 0.0
+
+
+def _load_profile_guide(root: Path, chapter: str) -> Dict[str, Any]:
+    try:
+        from src.style_profiler import load_profile, profile_to_style_guide
+        prof = load_profile(root / "input" / "book_profile.json")
+        if not prof:
+            return {}
+        return dict(profile_to_style_guide(prof, chapter_id=chapter))
+    except Exception:
+        return {}
+
+
+def audit_chapter(
+    root: Path,
+    chapter: str = "ch01",
+    window: Optional[int] = None,
+    profile_guide: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """统计层审计: 指标 + 窗口趋势 + 基线偏差, 返回结构化报告。"""
+    cfg: Dict[str, Any] = {}
+    try:
+        from src.config import config as _config
+        cfg = _config.pipeline.get("drift_audit", {}) or {}
+    except Exception:
+        cfg = {}
+    win = int(window if window is not None else cfg.get("window", 5))
+    win = max(1, win)
+    trend_threshold = float(cfg.get("trend_threshold", 0.25))
+    sentence_tol = float(cfg.get("sentence_len_tolerance", 0.30))
+
+    chunks = collect_chunk_texts(root / "output" / chapter)
+    per_chunk = [
+        {"chunk_id": cid, "metrics": chunk_style_metrics(text)}
+        for cid, text in chunks
+    ]
+    windows: List[Dict[str, Any]] = []
+    for start in range(0, len(per_chunk), win):
+        block = per_chunk[start:start + win]
+        if not block:
+            continue
+        metrics = block[0]["metrics"].keys()
+        windows.append({
+            "range": [block[0]["chunk_id"], block[-1]["chunk_id"]],
+            "size": len(block),
+            "mean": {k: round(_mean([b["metrics"][k] for b in block]), 4) for k in metrics},
+        })
+
+    flags: List[Dict[str, Any]] = []
+    if len(windows) >= 2:
+        first, last = windows[0]["mean"], windows[-1]["mean"]
+        for key in ("avg_sentence_len", "dialogue_ratio", "literary_density", "cjk_ratio"):
+            base = abs(first.get(key, 0.0)) or 1e-9
+            delta = (last.get(key, 0.0) - first.get(key, 0.0)) / base
+            if abs(delta) >= trend_threshold:
+                flags.append({
+                    "type": "window_trend",
+                    "metric": key,
+                    "delta_ratio": round(delta, 3),
+                    "detail": f"{key} 首窗 {first.get(key, 0.0):.2f} → 末窗 {last.get(key, 0.0):.2f}",
+                })
+
+    guide = profile_guide if profile_guide is not None else _load_profile_guide(root, chapter)
+    target_len = guide.get("avg_sentence_length")
+    actual_mean_len = _mean([c["metrics"]["avg_sentence_len"] for c in per_chunk])
+    if target_len and actual_mean_len and per_chunk:
+        try:
+            target = float(target_len)
+            if target > 0:
+                dev = (actual_mean_len - target) / target
+                if abs(dev) >= sentence_tol:
+                    flags.append({
+                        "type": "profile_deviation",
+                        "metric": "avg_sentence_len",
+                        "delta_ratio": round(dev, 3),
+                        "detail": (
+                            f"全书均值 {actual_mean_len:.1f} 与 profile 基线 {target:.1f} "
+                            f"偏差 {dev*100:.0f}%"
+                        ),
+                    })
+        except (TypeError, ValueError):
+            pass
+
+    return {
+        "chapter": chapter,
+        "chunk_count": len(per_chunk),
+        "window": win,
+        "per_chunk": per_chunk,
+        "windows": windows,
+        "drift_flags": flags,
+        "profile": {
+            "source": guide.get("_profile_source"),
+            "register_default": guide.get("register_default"),
+            "avg_sentence_length_target": guide.get("avg_sentence_length"),
+        },
+    }
+
+
+def jev_window_check(
+    chunks: List[Tuple[str, str]],
+    window: int = 5,
+    excerpt_chars: int = 600,
+) -> Dict[str, Any]:
+    """Jev 层: 相邻窗口配对评估 voice_drift / register_match（可选, 需要 backend）。"""
+    if len(chunks) < 2:
+        return {"available": False, "error": "chunks < 2"}
+    try:
+        from src.judges.judge import build_state
+        from src.judges.primitives import build_question_set
+        from src.judges.typesafe_backend import get_backend
+        from src.core.decision_engine import DecisionEngine  # noqa: F401  仅确认依赖可导入
+    except Exception as e:
+        return {"available": False, "error": f"import failed: {type(e).__name__}: {e}"}
+    try:
+        backend = get_backend()
+        primary_key = getattr(getattr(backend, "primary", None), "api_key", None)
+        if primary_key is None:
+            return {"available": False, "error": "backend 无 Jev 主链 (可能是单后端 mock)"}
+        if not primary_key:
+            return {
+                "available": False,
+                "error": "no SYSTEM_ONE_API_KEY (legacy MOARK_API_KEY / TYPESAFE_API_KEY)",
+            }
+    except Exception as e:
+        return {"available": False, "error": f"backend init failed: {type(e).__name__}: {e}"}
+
+    texts = [t for _cid, t in chunks]
+    blocks = [texts[i:i + window] for i in range(0, len(texts), window)]
+    questions = build_question_set()
+    pairs: List[Dict[str, Any]] = []
+    for i in range(len(blocks) - 1):
+        left = "".join(blocks[i])[:excerpt_chars]
+        right = "".join(blocks[i + 1])[:excerpt_chars]
+        if not left or not right:
+            continue
+        # 复用 voice_drift/register_match 语义: 把左窗当作"基线稿"、右窗当作"待查稿"
+        state = build_state(
+            source_text=left, raw_translation=left,
+            literary_translation=right, style_guide_stats={},
+        )
+        try:
+            answers = backend.evaluate(state, questions)
+        except Exception as e:
+            pairs.append({"pair": i, "error": f"{type(e).__name__}: {e}"})
+            continue
+        voice = answers.get("voice_drift")
+        register = answers.get("register_match")
+        entry: Dict[str, Any] = {"pair": i}
+        drifted = False
+        if voice is not None:
+            probs = getattr(voice, "probabilities", {}) or {}
+            entry["voice_severe_prob"] = probs.get("severe", 0.0)
+            drifted = drifted or probs.get("severe", 0.0) >= 0.5
+        if register is not None:
+            probs = getattr(register, "probabilities", {}) or {}
+            mismatch = probs.get("under", 0.0) + probs.get("over", 0.0)
+            entry["register_mismatch"] = round(mismatch, 3)
+            drifted = drifted or mismatch >= 0.4
+        entry["drifted"] = drifted
+        pairs.append(entry)
+    return {
+        "available": True,
+        "backend": getattr(backend, "last_backend", getattr(backend, "backend_kind", "unknown")),
+        "pairs": pairs,
+        "drifted_pairs": [p.get("pair") for p in pairs if p.get("drifted")],
+    }
+
+
+def summarize_report(report: Dict[str, Any]) -> str:
+    """渲染审计报告为可读文本（CLI 输出）。"""
+    lines = [
+        f"章节漂移审计: {report.get('chapter')} | chunks={report.get('chunk_count')} "
+        f"| window={report.get('window')}",
+    ]
+    prof = report.get("profile") or {}
+    if prof.get("avg_sentence_length_target") or prof.get("register_default"):
+        lines.append(
+            f"profile 基线: 目标句长={prof.get('avg_sentence_length_target')}, "
+            f"语域={prof.get('register_default') or '—'} (source={prof.get('source') or '—'})"
+        )
+    for w in report.get("windows") or []:
+        mean = w["mean"]
+        lines.append(
+            f"  窗口 {w['range'][0]}..{w['range'][1]} (n={w['size']}): "
+            f"句长≈{mean['avg_sentence_len']:.1f}, 文言密度={mean['literary_density']:.1f}/千字, "
+            f"对话句比={mean['dialogue_ratio']:.2f}, CJK={mean['cjk_ratio']:.2f}"
+        )
+    flags = report.get("drift_flags") or []
+    if flags:
+        lines.append(f"⚠️ 漂移警告 {len(flags)} 条:")
+        for f in flags:
+            lines.append(f"  - [{f.get('type')}] {f.get('metric')}: {f.get('detail')}")
+    else:
+        lines.append("✅ 未检测到超阈值漂移")
+    return "\n".join(lines)
 
 
 _INSTANCE_LOCK_FD: Optional[int] = None
@@ -48745,6 +49081,722 @@ __all__ = [
 ]
 
 
+# 维度 → (取值方式, 是否越低越好)
+#   noul          : 直接取 noul（越低越好）
+#   choice_severity: voice_drift 概率 → severity = P(subtle)*1 + P(severe)*2（越低越好）
+#   choice_mismatch: register_match 概率 → mismatch = P(under)+P(over)（越低越好）
+#   score_expected : 有序 rubric 概率 → 期望档位（越高越好）
+DIM_POLICY: Dict[str, Tuple[str, bool]] = {
+    "entity_consistency": ("noul", True),
+    "semantic_loss": ("noul", True),
+    "literal_residue": ("noul", True),
+    "cjk_compliance": ("noul", True),
+    "voice_drift": ("choice_severity", True),
+    "register_match": ("choice_mismatch", True),
+    "style_compliance_score": ("score_expected", False),
+}
+
+
+def _as_fields(answer: Any) -> Optional[Tuple[str, Any, float]]:
+    """归一化 answer → (kind, payload, confidence)；无法解析返回 None。
+
+    支持 dataclass（NoulAnswer/ChoiceAnswer/ScoreAnswer）与 to_dict() 序列化形态。
+    """
+    if answer is None:
+        return None
+    if isinstance(answer, dict):
+        kind = answer.get("type")
+        conf = answer.get("confidence")
+        if kind == "noul":
+            noul = float(answer.get("noul", 0.0) or 0.0)
+            conf = float(conf) if conf is not None else max(noul, 1.0 - noul)
+            return ("noul", noul, conf)
+        if kind == "choice":
+            probs = {str(k): float(v) for k, v in (answer.get("probabilities") or {}).items()}
+            return ("choice", probs, float(conf or 0.0))
+        if kind == "score":
+            probs = {int(k): float(v) for k, v in (answer.get("probabilities") or {}).items()}
+            return ("score", probs, float(conf or 0.0))
+        return None
+    # dataclass 形态
+    kind = getattr(answer, "type", None)
+    if kind == "noul":
+        return ("noul", float(getattr(answer, "noul", 0.0)), float(getattr(answer, "confidence", 0.0)))
+    if kind == "choice":
+        probs = {str(k): float(v) for k, v in (getattr(answer, "probabilities", {}) or {}).items()}
+        return ("choice", probs, float(getattr(answer, "confidence", 0.0)))
+    if kind == "score":
+        probs = {int(k): float(v) for k, v in (getattr(answer, "probabilities", {}) or {}).items()}
+        return ("score", probs, float(getattr(answer, "confidence", 0.0)))
+    # 部分 dataclass 无 type 属性时按字段名兜底
+    if hasattr(answer, "noul"):
+        return ("noul", float(getattr(answer, "noul")), float(getattr(answer, "confidence", 0.0)))
+    if hasattr(answer, "probabilities"):
+        probs_raw = getattr(answer, "probabilities", {}) or {}
+        conf = float(getattr(answer, "confidence", 0.0))
+        if hasattr(answer, "choice"):
+            return ("choice", {str(k): float(v) for k, v in probs_raw.items()}, conf)
+        return ("score", {int(k): float(v) for k, v in probs_raw.items()}, conf)
+    return None
+
+
+def _dim_value(kind: str, payload: Any, method: str) -> Optional[float]:
+    """按 method 把 payload 折算成可比较的数值。"""
+    if method == "noul":
+        return float(payload)
+    if kind != "choice" and method in ("choice_severity", "choice_mismatch"):
+        return None
+    if kind != "score" and method == "score_expected":
+        return None
+    if method == "choice_severity":
+        return float(payload.get("subtle", 0.0)) * 1.0 + float(payload.get("severe", 0.0)) * 2.0
+    if method == "choice_mismatch":
+        return float(payload.get("under", 0.0)) + float(payload.get("over", 0.0))
+    if method == "score_expected":
+        return sum(float(level) * p for level, p in payload.items())
+    return None
+
+
+def arbitrate_answers(
+    answers_a: Dict[str, Any],
+    answers_b: Dict[str, Any],
+    *,
+    min_confidence: float = 0.5,
+    tie_epsilon: float = 0.05,
+    close_margin: float = 0.15,
+) -> Dict[str, Any]:
+    """配对比较两组 answers → 每维胜负 + 总体建议。
+
+    Args:
+        answers_a/answers_b: {dim_name: Answer}（dataclass 或 to_dict() 形态）
+        min_confidence: 任一候选该维 confidence 低于此值 → skip（不投票）
+        tie_epsilon: |value_a - value_b| ≤ 该值 → 该维计平票
+        close_margin: 胜出 margin ≤ 该值 → 记入 close_dimensions（人工关注）
+    """
+    dims: Dict[str, Any] = {}
+    votes = {"A": 0, "B": 0, "tie": 0, "skipped": 0}
+    close_dims = []
+    skipped_reasons: Dict[str, str] = {}
+
+    for dim, (method, lower_is_better) in DIM_POLICY.items():
+        fa = _as_fields(answers_a.get(dim)) if isinstance(answers_a, dict) else None
+        fb = _as_fields(answers_b.get(dim)) if isinstance(answers_b, dict) else None
+        if fa is None or fb is None:
+            votes["skipped"] += 1
+            skipped_reasons[dim] = "missing"
+            continue
+        kind_a, payload_a, conf_a = fa
+        kind_b, payload_b, conf_b = fb
+        if conf_a < min_confidence or conf_b < min_confidence:
+            votes["skipped"] += 1
+            skipped_reasons[dim] = f"low_confidence(a={conf_a:.2f}, b={conf_b:.2f})"
+            dims[dim] = {"status": "skipped_low_confidence", "conf_a": conf_a, "conf_b": conf_b}
+            continue
+        value_a = _dim_value(kind_a, payload_a, method)
+        value_b = _dim_value(kind_b, payload_b, method)
+        if value_a is None or value_b is None:
+            votes["skipped"] += 1
+            skipped_reasons[dim] = "unsupported_payload"
+            continue
+
+        margin = value_a - value_b
+        if abs(margin) <= tie_epsilon:
+            winner = "tie"
+            votes["tie"] += 1
+        else:
+            a_better = (margin < 0) if lower_is_better else (margin > 0)
+            winner = "A" if a_better else "B"
+            votes[winner] += 1
+            if abs(margin) <= close_margin:
+                close_dims.append(dim)
+        dims[dim] = {
+            "status": "voted",
+            "winner": winner,
+            "value_a": round(value_a, 4),
+            "value_b": round(value_b, 4),
+            "margin_a_minus_b": round(margin, 4),
+            "conf_a": round(conf_a, 3),
+            "conf_b": round(conf_b, 3),
+            "lower_is_better": lower_is_better,
+        }
+
+    if votes["A"] > votes["B"]:
+        winner = "A"
+    elif votes["B"] > votes["A"]:
+        winner = "B"
+    else:
+        winner = "tie"
+
+    return {
+        "winner": winner,
+        "votes": votes,
+        "dimensions": dims,
+        "close_dimensions": close_dims,
+        "skipped_reasons": skipped_reasons,
+    }
+
+
+def evaluate_with_backend(backend: Any, state_a: Any, state_b: Any, questions: Dict[str, Dict[str, Any]]):
+    """对两个候选 state 各跑一遍同一组 questions（同一次 bench 用同一 backend）。"""
+    answers_a = backend.evaluate(state_a, questions)
+    answers_b = backend.evaluate(state_b, questions)
+    return answers_a, answers_b
+
+
+def summarize(result: Dict[str, Any]) -> str:
+    """把 arbitrate_answers 结果渲染成可读文本（给 CLI/日志用）。"""
+    lines = []
+    votes = result.get("votes", {})
+    lines.append(
+        f"配对仲裁: winner={result.get('winner')} "
+        f"(A={votes.get('A', 0)}, B={votes.get('B', 0)}, tie={votes.get('tie', 0)}, "
+        f"skipped={votes.get('skipped', 0)})"
+    )
+    for dim, info in (result.get("dimensions") or {}).items():
+        if info.get("status") == "skipped_low_confidence":
+            lines.append(f"  - {dim}: skipped (low conf a={info.get('conf_a')}, b={info.get('conf_b')})")
+            continue
+        lines.append(
+            f"  - {dim}: {info.get('winner')} "
+            f"(a={info.get('value_a')} vs b={info.get('value_b')}, "
+            f"margin={info.get('margin_a_minus_b')})"
+        )
+    if result.get("close_dimensions"):
+        lines.append(f"  ⚠️ close dimensions: {', '.join(result['close_dimensions'])}")
+    if result.get("skipped_reasons"):
+        lines.append(f"  skipped: {result['skipped_reasons']}")
+    return "\n".join(lines)
+
+
+DECISION_TARGET_REPAIR_SCHEMA_VERSION = 1
+_PURE_CJK_RE = re.compile(r"^[\u4e00-\u9fff]{2,16}$")
+
+
+def _now_iso() -> str:
+    return _dt.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _run_id() -> str:
+    now = _dt.datetime.now().astimezone()
+    return now.strftime("%Y%m%dT%H%M%S-%f")
+
+
+def _atomic_json(path: Path, payload: Any) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+                   encoding="utf-8")
+    tmp.replace(path)
+
+
+def _atomic_text(path: Path, text: str) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)
+
+
+def _target_repair_read_json(path: Path) -> Optional[dict]:
+    try:
+        value = json.loads(Path(path).read_text(encoding="utf-8"))
+        return value if isinstance(value, dict) else None
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+
+
+def _dtar_read_final_text(output_dir: Path, chapter: str, chunk_id: str) -> str:
+    payload = _target_repair_read_json(Path(output_dir) / chapter / f"{chunk_id}_final.json")
+    if not payload:
+        return ""
+    return body_before_footnotes(payload.get("text"))
+
+
+def _dtar_source_positive_ids(tasks: Dict[str, dict], source_key: str) -> set:
+    out = set()
+    for chunk_id, task in tasks.items():
+        if _source_phrase_spans(
+                str(task.get("text_content") or ""), source_key):
+            out.add(str(chunk_id))
+    return out
+
+
+def _candidate_evidence(
+    *,
+    source_key: str,
+    target: str,
+    form: str,
+    tasks: Dict[str, dict],
+    corpus: Dict[str, str],
+    pending_chunk_ids: List[str],
+    pending_texts: Dict[str, str],
+    other_target_keys: set,
+) -> Tuple[Optional[dict], str]:
+    if not _PURE_CJK_RE.fullmatch(form):
+        return None, "candidate_not_pure_cjk"
+    target_key = _name_key(target)
+    form_key = _name_key(form)
+    if not form_key or form_key == target_key:
+        return None, "candidate_equals_target"
+    if form in target or target in form:
+        return None, "candidate_is_target_fragment"
+    if form_key in other_target_keys:
+        return None, "candidate_owned_by_other_decision"
+    if any(not pending_texts.get(chunk_id)
+           or form not in pending_texts[chunk_id]
+           for chunk_id in pending_chunk_ids):
+        return None, "candidate_missing_from_pending_final"
+
+    positive_ids = _dtar_source_positive_ids(tasks, source_key)
+    if len(positive_ids) < 3:
+        return None, "insufficient_source_positive_chunks"
+    if any(str((tasks.get(chunk_id) or {}).get("state") or "") != "COMPLETED"
+           for chunk_id in positive_ids):
+        return None, "source_positive_chunk_not_completed"
+
+    target_ids = {chunk_id for chunk_id in positive_ids
+                  if target in corpus.get(chunk_id, "")}
+    form_ids = {chunk_id for chunk_id in positive_ids
+                if form in corpus.get(chunk_id, "")}
+    if target_ids & form_ids:
+        return None, "target_and_candidate_coexist"
+    union_ids = target_ids | form_ids
+    negative_ids = {
+        chunk_id for chunk_id, text in corpus.items()
+        if chunk_id not in positive_ids and form in text
+    }
+    if len(form_ids) < len(target_ids) + 2:
+        return None, "candidate_gain_below_two_chunks"
+    if not union_ids or len(form_ids) * 4 < len(union_ids) * 3:
+        return None, "candidate_below_three_quarter_share"
+    if len(negative_ids) > max(2, len(form_ids) // 2):
+        return None, "candidate_too_frequent_outside_source_positive"
+
+    return {
+        "form": form,
+        "source_positive_chunks": len(positive_ids),
+        "target_chunks": sorted(target_ids),
+        "candidate_chunks": sorted(form_ids),
+        "target_hits": len(target_ids),
+        "candidate_hits": len(form_ids),
+        "stale_chunks": sorted(target_ids),
+        "explicit_union_chunks": sorted(union_ids),
+        "candidate_share_of_union": round(
+            len(form_ids) / max(1, len(union_ids)), 4),
+        "negative_chunks": sorted(negative_ids),
+    }, ""
+
+
+def audit_decision_target_repairs(
+    project_root: Path,
+    *,
+    decision_db: Optional[Path] = None,
+    workflow_db: Optional[Path] = None,
+    output_dir: Optional[Path] = None,
+    term_report_dir: Optional[Path] = None,
+    json_out: Optional[Path] = None,
+    md_out: Optional[Path] = None,
+) -> Dict[str, Any]:
+    root = Path(project_root)
+    db_path = (Path(decision_db) if decision_db
+               else root / "db" / "decision_db.sqlite")
+    wf_path = Path(workflow_db) if workflow_db else root / "db" / "workflow.db"
+    out_dir = Path(output_dir) if output_dir else root / "output"
+    run_id = _run_id()
+    nested = (Path(term_report_dir) if term_report_dir
+              else out_dir / "decision_target_authority_repair" / run_id)
+    jpath = (Path(json_out) if json_out
+             else out_dir / "decision_target_authority_repair.json")
+    mpath = (Path(md_out) if md_out
+             else out_dir / "decision_target_authority_repair.md")
+    result: Dict[str, Any] = {
+        "schema_version": DECISION_TARGET_REPAIR_SCHEMA_VERSION,
+        "mode": "read_only",
+        "write_attempted": False,
+        "generated_at": _now_iso(),
+        "run_id": run_id,
+        "candidates": [],
+        "blocked_groups": [],
+        "counts": {},
+        "errors": [],
+        "json_path": str(jpath),
+        "md_path": str(mpath),
+        "ok": False,
+    }
+    context = load_pending_context(
+        root, decision_db=db_path, workflow_db=wf_path, output_dir=out_dir)
+    if not context.get("available"):
+        result["errors"].append(
+            str(context.get("reason") or "pending_context_unavailable"))
+        _atomic_json(jpath, result)
+        _atomic_text(mpath, _target_repair_render_markdown(result))
+        return result
+
+    term_audit = audit_term_forms(
+        root,
+        decision_db=db_path,
+        workflow_db=wf_path,
+        output_dir=out_dir,
+        json_out=nested / "term_form_audit.json",
+        md_out=nested / "term_form_audit.md",
+    )
+    result["term_audit_counts"] = term_audit.get("counts") or {}
+    result["errors"].extend(str(error) for error in term_audit.get("errors") or [])
+    if not term_audit.get("ok"):
+        _atomic_json(jpath, result)
+        _atomic_text(mpath, _target_repair_render_markdown(result))
+        return result
+
+    decisions = context.get("decisions") or {}
+    tasks = context.get("tasks") or {}
+    pending_by_chunk = {
+        str(row.get("chunk_id") or ""): row
+        for row in context.get("pending") or []
+    }
+    corpus = {}
+    for chunk_id, task in tasks.items():
+        if str(task.get("state") or "") != "COMPLETED":
+            continue
+        chapter = str(task.get("chapter_id") or str(chunk_id)[:4])
+        corpus[str(chunk_id)] = _dtar_read_final_text(
+            out_dir, chapter, str(chunk_id))
+
+    all_target_keys = {
+        _name_key(_target_core(str(row.get("translation") or "")))
+        for row in decisions.values()
+        if _name_key(_target_core(str(row.get("translation") or "")))
+    }
+    for group in term_audit.get("groups") or []:
+        decision_id = int(group.get("decision_id") or 0)
+        source_key = str(group.get("source_key") or "")
+        target = str(group.get("target") or "")
+        pending_chunks = [str(value) for value in
+                          group.get("pending_chunks") or []]
+        blocked: Dict[str, Any] = {
+            "decision_id": decision_id,
+            "source_key": source_key,
+            "target": target,
+            "pending_chunks": pending_chunks,
+            "reason": "",
+        }
+        decision = decisions.get(decision_id)
+        core = _target_core(target)
+        if str(group.get("classification") or "") != "target_missing_contract":
+            blocked["reason"] = "classification:" + str(
+                group.get("classification") or "")
+        elif not decision:
+            blocked["reason"] = "decision_missing"
+        elif str(decision.get("source_key") or "") != source_key:
+            blocked["reason"] = "decision_source_changed"
+        elif str(decision.get("translation") or "") != target:
+            blocked["reason"] = "decision_translation_changed"
+        elif int(decision.get("locked") or 0):
+            blocked["reason"] = "decision_locked"
+        elif core.strip() != target.strip() or not _PURE_CJK_RE.fullmatch(core):
+            blocked["reason"] = "decision_target_has_editorial_prose"
+        elif not pending_chunks or any(
+                chunk_id not in pending_by_chunk for chunk_id in pending_chunks):
+            blocked["reason"] = "pending_context_incomplete"
+
+        pending_texts = {}
+        if not blocked["reason"]:
+            for chunk_id in pending_chunks:
+                if int(pending_by_chunk[chunk_id].get("decision_id") or 0) != decision_id:
+                    blocked["reason"] = "pending_decision_mismatch:" + chunk_id
+                    break
+                pending_texts[chunk_id] = corpus.get(chunk_id, "")
+                if not pending_texts[chunk_id]:
+                    blocked["reason"] = "pending_final_missing:" + chunk_id
+                    break
+
+        if not blocked["reason"]:
+            other_targets = set(all_target_keys)
+            other_targets.discard(_name_key(core))
+            chosen = None
+            rejected: List[Dict[str, str]] = []
+            for candidate in group.get("candidates") or []:
+                form = str(candidate.get("form") or "").strip()
+                evidence, reason = _candidate_evidence(
+                    source_key=source_key,
+                    target=core,
+                    form=form,
+                    tasks=tasks,
+                    corpus=corpus,
+                    pending_chunk_ids=pending_chunks,
+                    pending_texts=pending_texts,
+                    other_target_keys=other_targets,
+                )
+                if evidence:
+                    chosen = evidence
+                    break
+                rejected.append({"form": form, "reason": reason})
+            if not chosen:
+                blocked["reason"] = "no_safe_candidate"
+                blocked["rejected_candidates"] = rejected[:8]
+            else:
+                result["candidates"].append({
+                    "decision_id": decision_id,
+                    "source_key": source_key,
+                    "old_translation": target,
+                    "new_translation": chosen["form"],
+                    "pending_chunks": pending_chunks,
+                    "stale_chunks": chosen["stale_chunks"],
+                    "evidence": chosen,
+                })
+                continue
+        result["blocked_groups"].append(blocked)
+
+    result.update({
+        "counts": {
+            "groups": len(term_audit.get("groups") or []),
+            "candidates": len(result["candidates"]),
+            "blocked": len(result["blocked_groups"]),
+        },
+        "ok": not result["errors"],
+    })
+    _atomic_json(jpath, result)
+    _atomic_text(mpath, _target_repair_render_markdown(result))
+    return result
+
+
+def _sqlite_backup(source: Path, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    src = sqlite3.connect(str(source))
+    dst = sqlite3.connect(str(target))
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+
+
+def apply_decision_target_repairs(
+    project_root: Path,
+    *,
+    decision_db: Optional[Path] = None,
+    workflow_db: Optional[Path] = None,
+    output_dir: Optional[Path] = None,
+    apply: bool = False,
+    run_id: str = "",
+) -> Dict[str, Any]:
+    root = Path(project_root)
+    db_path = (Path(decision_db) if decision_db
+               else root / "db" / "decision_db.sqlite")
+    wf_path = Path(workflow_db) if workflow_db else root / "db" / "workflow.db"
+    out_dir = Path(output_dir) if output_dir else root / "output"
+    plan = audit_decision_target_repairs(
+        root,
+        decision_db=db_path,
+        workflow_db=wf_path,
+        output_dir=out_dir,
+        json_out=out_dir / "decision_target_authority_repair_plan.json",
+        md_out=out_dir / "decision_target_authority_repair_plan.md",
+    )
+    effective_run_id = run_id or str(plan.get("run_id") or _run_id())
+    jpath = out_dir / "decision_target_authority_repair_apply.json"
+    mpath = out_dir / "decision_target_authority_repair_apply.md"
+    result: Dict[str, Any] = {
+        "schema_version": DECISION_TARGET_REPAIR_SCHEMA_VERSION,
+        "mode": "apply" if apply else "read_only",
+        "write_attempted": False,
+        "generated_at": _now_iso(),
+        "run_id": effective_run_id,
+        "plan_counts": plan.get("counts") or {},
+        "actions": [],
+        "blocked_groups": plan.get("blocked_groups") or [],
+        "errors": list(plan.get("errors") or []),
+        "backup_path": "",
+        "json_path": str(jpath),
+        "md_path": str(mpath),
+        "ok": False,
+    }
+    if not apply:
+        result["ok"] = bool(plan.get("ok"))
+        _atomic_json(jpath, result)
+        _atomic_text(mpath, _render_apply_markdown(result))
+        return result
+    if result["errors"] or not plan.get("candidates"):
+        result["ok"] = not result["errors"]
+        _atomic_json(jpath, result)
+        _atomic_text(mpath, _render_apply_markdown(result))
+        return result
+
+    backup_path = (out_dir / "decision_target_authority_repair" /
+                   effective_run_id / "decision_db.sqlite.bak")
+    try:
+        _sqlite_backup(db_path, backup_path)
+    except Exception as exc:
+        result["errors"].append(
+            "backup_failed:%s:%s" % (type(exc).__name__, exc))
+        _atomic_json(jpath, result)
+        _atomic_text(mpath, _render_apply_markdown(result))
+        return result
+    result["backup_path"] = str(backup_path)
+    result["write_attempted"] = True
+
+    con = sqlite3.connect(str(db_path), timeout=30)
+    con.row_factory = sqlite3.Row
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        for candidate in plan["candidates"]:
+            did = int(candidate["decision_id"])
+            row = con.execute(
+                "SELECT source_key, translation, locked, reason "
+                "FROM decision_db WHERE id=?", (did,)).fetchone()
+            if not row:
+                raise RuntimeError("decision_missing:%s" % did)
+            if str(row["source_key"]) != candidate["source_key"]:
+                raise RuntimeError("decision_source_changed:%s" % did)
+            if str(row["translation"]) != candidate["old_translation"]:
+                raise RuntimeError("decision_translation_changed:%s" % did)
+            if int(row["locked"] or 0):
+                raise RuntimeError("decision_locked:%s" % did)
+            marker = ("Round 158 decision target authority repair: %s -> %s "
+                      "(pending=%d)" % (
+                          candidate["old_translation"],
+                          candidate["new_translation"],
+                          len(candidate.get("pending_chunks") or [])))
+            reason = str(row["reason"] or "")
+            if marker not in reason:
+                reason = (reason.rstrip() + " | " + marker).strip(" |")
+            con.execute(
+                "UPDATE decision_db SET translation=?, reason=?, "
+                "updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                (candidate["new_translation"], reason, did))
+            for chunk_id in candidate.get("stale_chunks") or []:
+                existing = con.execute(
+                    "SELECT decision_id, source_key FROM pending_backtrack "
+                    "WHERE chunk_id=?", (chunk_id,)).fetchone()
+                if existing and (
+                        int(existing["decision_id"] or 0) != did
+                        or str(existing["source_key"]) != candidate["source_key"]):
+                    raise RuntimeError("pending_conflict:%s" % chunk_id)
+                con.execute(
+                    "INSERT INTO pending_backtrack (chunk_id, decision_id, "
+                    "source_key, queue_rounds, created_at, updated_at) "
+                    "VALUES (?, ?, ?, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) "
+                    "ON CONFLICT(chunk_id) DO UPDATE SET "
+                    "decision_id=excluded.decision_id, "
+                    "source_key=excluded.source_key, "
+                    "queue_rounds=COALESCE(pending_backtrack.queue_rounds,0)+1, "
+                    "updated_at=CURRENT_TIMESTAMP",
+                    (chunk_id, did, candidate["source_key"]))
+            result["actions"].append({
+                "decision_id": did,
+                "source_key": candidate["source_key"],
+                "old_translation": candidate["old_translation"],
+                "new_translation": candidate["new_translation"],
+                "pending_chunks": candidate.get("pending_chunks") or [],
+                "queued_chunks": candidate.get("stale_chunks") or [],
+                "status": "applied",
+            })
+        con.commit()
+    except Exception as exc:
+        try:
+            con.rollback()
+        except sqlite3.Error:
+            pass
+        result["errors"].append("%s:%s" % (type(exc).__name__, exc))
+        _atomic_json(jpath, result)
+        _atomic_text(mpath, _render_apply_markdown(result))
+        return result
+    finally:
+        con.close()
+
+    post = load_pending_context(
+        root, decision_db=db_path, workflow_db=wf_path, output_dir=out_dir)
+    if post.get("available"):
+        snapshot = classify_pending_snapshot(post)
+        impacted = {
+            str(chunk_id)
+            for action in result["actions"]
+            for chunk_id in ((action.get("pending_chunks") or [])
+                             + (action.get("queued_chunks") or []))
+        }
+        result["post_pending"] = [
+            entry for entry in snapshot.get("entries") or []
+            if str(entry.get("chunk_id") or "") in impacted
+        ]
+    result["ok"] = not result["errors"]
+    _atomic_json(jpath, result)
+    _atomic_text(mpath, _render_apply_markdown(result))
+    return result
+
+
+def _target_repair_render_markdown(result: Dict[str, Any]) -> str:
+    lines = ["# Decision 目标权威修正（只读）", "",
+             "- 生成时间: %s" % result.get("generated_at"),
+             "- 模式: **read_only**",
+             "- 统计: `%s`" % (result.get("counts") or {}), ""]
+    for candidate in result.get("candidates") or []:
+        evidence = candidate.get("evidence") or {}
+        lines.extend([
+            "## #%s %s" % (candidate.get("decision_id"),
+                            candidate.get("source_key")),
+            "- 目标: `%s` → `%s`" % (
+                candidate.get("old_translation"),
+                candidate.get("new_translation")),
+            "- 证据: target=%s, candidate=%s, union=%s, share=%s" % (
+                evidence.get("target_hits"), evidence.get("candidate_hits"),
+                len(evidence.get("explicit_union_chunks") or []),
+                evidence.get("candidate_share_of_union")),
+            "- pending: " + ", ".join(
+                "`%s`" % value for value in candidate.get("pending_chunks") or []),
+            "- 待重跑旧形态: " + ", ".join(
+                "`%s`" % value for value in candidate.get("stale_chunks") or []),
+            "",
+        ])
+    for blocked in result.get("blocked_groups") or []:
+        lines.append("- BLOCKED #%s %s: `%s`" % (
+            blocked.get("decision_id"), blocked.get("source_key"),
+            blocked.get("reason")))
+    if result.get("errors"):
+        lines.extend(["", "## 错误", ""] + [
+            "- `%s`" % error for error in result["errors"]])
+    lines.extend(["", "本报告不修改正文、Decision、registry、pending 或 workflow。", ""])
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _render_apply_markdown(result: Dict[str, Any]) -> str:
+    lines = ["# Decision 目标权威修正（受控写入）", "",
+             "- 生成时间: %s" % result.get("generated_at"),
+             "- 模式: **%s**" % result.get("mode"),
+             "- ok: `%s`；写入尝试: `%s`" % (
+                 result.get("ok"), result.get("write_attempted")),
+             "- 备份: `%s`" % (result.get("backup_path") or "(无)"), ""]
+    for action in result.get("actions") or []:
+        lines.extend([
+            "## #%s %s" % (action.get("decision_id"), action.get("source_key")),
+            "- `%s` → `%s`" % (
+                action.get("old_translation"), action.get("new_translation")),
+            "- pending: " + ", ".join(
+                "`%s`" % value for value in action.get("pending_chunks") or []),
+            "- queued: " + ", ".join(
+                "`%s`" % value for value in action.get("queued_chunks") or []),
+            "- 状态: `%s`" % action.get("status"),
+            "",
+        ])
+    for entry in result.get("post_pending") or []:
+        lines.append("- post-pending `%s`: `%s`" % (
+            entry.get("chunk_id"), entry.get("status")))
+    for blocked in result.get("blocked_groups") or []:
+        lines.append("- BLOCKED #%s %s: `%s`" % (
+            blocked.get("decision_id"), blocked.get("source_key"),
+            blocked.get("reason")))
+    if result.get("errors"):
+        lines.extend(["", "## 错误", ""] + [
+            "- `%s`" % error for error in result["errors"]])
+    return "\n".join(lines).rstrip() + "\n"
+
+
+__all__ = [
+    "DECISION_TARGET_REPAIR_SCHEMA_VERSION",
+    "apply_decision_target_repairs",
+    "audit_decision_target_repairs",
+]
+
+
 
 try:
     from typesafe_sdk import (
@@ -49033,7 +50085,7 @@ def normalize_api_root(value: Any) -> str:
 
 def _api_base_host(value: str) -> str:
     try:
-        return urlparse(value or "").netloc
+        return urlparse(value or "").hostname or ""
     except Exception:
         return ""
 
@@ -49124,7 +50176,7 @@ def classify_backend_error(
             "category": "auth",
             "retryable": False,
             "msg": str(exc)[:200],
-            "action": "check MOARK_API_KEY / legacy TYPESAFE_API_KEY",
+            "action": "check SYSTEM_ONE_API_KEY (legacy MOARK_API_KEY / TYPESAFE_API_KEY)",
         }
     if has_400:
         return {
@@ -49138,7 +50190,7 @@ def classify_backend_error(
         if isinstance(exc, getattr(sdk, "TypeSafeAuthenticationError", ())):
             return {
                 "category": "auth", "retryable": False,
-                "msg": str(exc)[:200], "action": "check MOARK_API_KEY / legacy TYPESAFE_API_KEY",
+                "msg": str(exc)[:200], "action": "check SYSTEM_ONE_API_KEY (legacy MOARK_API_KEY / TYPESAFE_API_KEY)",
             }
         if isinstance(exc, getattr(sdk, "TypeSafeRateLimitError", ())):
             return {
@@ -49283,13 +50335,13 @@ class JevBackend(SystemOneBackend):
     ):
         cfg = _load_typesafe_config()
 
-        # Priority: explicit > config (resolved ${MOARK_API_KEY}) > MOARK env >
-        # legacy TYPESAFE_API_KEY.  Config/MOARK must win over the legacy env
-        # name: on this machine TYPESAFE_API_KEY still holds the expired Jev
-        # key, while MOARK_API_KEY is the working d3 credential.
+        # Priority: explicit > config (resolved ${SYSTEM_ONE_API_KEY}) >
+        # SYSTEM_ONE_API_KEY env > legacy MOARK_API_KEY > TYPESAFE_API_KEY.
+        # Config/canonical env must win over legacy names during migration.
         if api_key is None:
             api_key = (
                 _config_text(cfg.get("api_key"))
+                or _config_text(os.environ.get("SYSTEM_ONE_API_KEY"))
                 or _config_text(os.environ.get("MOARK_API_KEY"))
                 or _config_text(os.environ.get("TYPESAFE_API_KEY"))
             )
@@ -49322,8 +50374,8 @@ class JevBackend(SystemOneBackend):
             from typesafe_sdk import TypeSafeClient
             if not self.api_key:
                 raise RuntimeError(
-                    "System One 后端需要 MOARK_API_KEY（兼容 TYPESAFE_API_KEY）环境变量、"
-                    "config typesafe.api_key，或显式传入"
+                    "System One 后端需要 SYSTEM_ONE_API_KEY（兼容旧名 MOARK_API_KEY / "
+                    "TYPESAFE_API_KEY）环境变量、config typesafe.api_key，或显式传入"
                 )
             # Round 107: keep proxy support.  httpx2 only accepts
             # socks5/socks5h, so normalize the common socks:// spelling.
@@ -49913,7 +50965,7 @@ class FallbackBackend(SystemOneBackend):
     """三级 fallback 链：MoArk d3 → OpenAICompat → Mock（启发式）
 
     适用场景：
-      - 有 MOARK_API_KEY + 网络可达：MoArk d3 原生
+      - 有 SYSTEM_ONE_API_KEY + 网络可达：System One 原生
       - 无 typesafe API 但有 OpenAI 兼容 LLM：MiniMax / DeepSeek
       - 完全离线或网络中断：Mock 启发式（仅用于架构验证，不保证精度）
     """
@@ -50045,7 +51097,7 @@ class FallbackBackend(SystemOneBackend):
             if self._jev_auth_dead or self._jev_model_dead or self._jev_quota_dead:
                 logger.debug("Jev 跳过：%s", self._jev_disabled_reason or "鉴权/依赖不可用")
             else:
-                logger.debug("Jev 跳过：无 MOARK_API_KEY / TYPESAFE_API_KEY")
+                logger.debug("Jev 跳过：无 SYSTEM_ONE_API_KEY / MOARK_API_KEY / TYPESAFE_API_KEY")
             if self.allow_openai_fallback:
                 # 无 Jev key 时仍可走 OpenAICompat（显式开启）
                 try:
@@ -51303,7 +52355,10 @@ _SRC_SUBMODULES = {
         "differing_char", "is_plausible_name_variant",
         "_ENTITY_COMMON_CHARS", "_ENTITY_COMMON_WORDS",
     ],
-    "src.config": ["Config", "get_config", "config"],
+    "src.config": [
+        "Config", "get_config", "config",
+        "EFFORT_LEVELS_BY_PROVIDER", "effort_provider_of",
+    ],
     "src.core.scheduler": ["TaskState", "TaskScheduler", "VALID_TRANSITIONS"],
     "src.core.decision_engine": [
         "DecisionLevel", "DecisionEngine", "query_high_confidence_entities",
@@ -51334,6 +52389,25 @@ _SRC_SUBMODULES = {
     "src.agents.rewriter_agent": ["LiteraryRewriterAgent"],
     "src.agents.critic_agent": ["CriticAgent"],
     "src.agents.judge_agent": ["JudgeAgent"],
+    "src.judges.pairwise": [
+        "DIM_POLICY", "_as_fields", "_dim_value", "arbitrate_answers",
+        "evaluate_with_backend", "summarize",
+    ],
+    "src.drift_audit": [
+        "_SENT_RE", "_LITERARY_RE", "_DIALOGUE_RE", "_CHUNK_NUM_RE",
+        "collect_chunk_texts", "chunk_style_metrics", "_mean",
+        "_load_profile_guide", "audit_chapter", "jev_window_check",
+        "summarize_report",
+    ],
+    "src.decision_target_authority_repair": [
+        "DECISION_TARGET_REPAIR_SCHEMA_VERSION", "_PURE_CJK_RE",
+        "_now_iso", "_run_id", "_atomic_json", "_atomic_text",
+        "_target_repair_read_json", "_dtar_read_final_text",
+        "_dtar_source_positive_ids", "_candidate_evidence",
+        "audit_decision_target_repairs", "_sqlite_backup",
+        "apply_decision_target_repairs", "_target_repair_render_markdown",
+        "_render_apply_markdown",
+    ],
     "src.pipeline": ["TranslationPipeline", "consolidate_dirty_chapters", "run_final_gate"],
     "src.task_logging": [
         "CST", "RUN_ID_ENV", "LOG_ENABLED_ENV", "LOG_DIR_ENV", "DEFAULT_LOG_DIR",

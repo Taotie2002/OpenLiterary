@@ -64,7 +64,7 @@ def _classify_backend_error(exc: Exception) -> Dict[str, Any]:
             return {
                 "category": "auth",
                 "msg": str(exc),
-                "action": "check MOARK_API_KEY (legacy TYPESAFE_API_KEY)",
+                "action": "check SYSTEM_ONE_API_KEY (legacy MOARK_API_KEY / TYPESAFE_API_KEY)",
             }
         if isinstance(exc, TypeSafeRateLimitError):
             return {"category": "rate_limit", "msg": str(exc), "action": "wait or upgrade quota"}

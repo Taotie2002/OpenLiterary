@@ -161,6 +161,40 @@ def test_same_evidence_does_not_rearm_twice(tmp_path):
     assert pipeline.scheduler.get_task("ch04_chunk010")["state"] == "PERMANENTLY_FAILED"
 
 
+def test_legacy_event_without_fingerprint_records_baseline_before_rearm(tmp_path):
+    pipeline = _rescue_pipeline(tmp_path)
+    task = pipeline.scheduler.get_task("ch04_chunk010")
+    append_rescue_event(pipeline._root_dir, {
+        "chunk_id": "ch04_chunk010",
+        "failure_class": "quality",
+        "reason": "[STAGNATION] legacy event without fingerprint",
+        "action": "quarantine",
+        "result": "quarantined",
+    })
+
+    assert pipeline._auto_rescue_existing_failures() == 0
+    assert pipeline.scheduler.get_task("ch04_chunk010")["state"] == "PERMANENTLY_FAILED"
+    baseline = latest_events_by_chunk(tmp_path)["ch04_chunk010"]
+    assert baseline["action"] == "evidence_baseline"
+    assert baseline["result"] == "quarantined"
+    assert baseline["evidence_fingerprint"] == pipeline._rescue_fingerprint(
+        pipeline.scheduler.get_task("ch04_chunk010"))
+
+    conn = sqlite3.connect(str(tmp_path / "db" / "decision_db.sqlite"))
+    conn.execute(
+        "UPDATE entity_registry SET source_names=? WHERE canonical_name='和平部'",
+        (json.dumps(["Ministry of Peace", "the Peace Ministry"],
+                    ensure_ascii=False),),
+    )
+    conn.commit()
+    conn.close()
+
+    assert pipeline._auto_rescue_existing_failures() == 1
+    event = latest_events_by_chunk(tmp_path)["ch04_chunk010"]
+    assert event["action"] == "evidence_rearm"
+    assert event["result"] == "queued"
+
+
 def _consolidate_project(tmp_path, state):
     db_dir = tmp_path / "db"
     db_dir.mkdir(parents=True)

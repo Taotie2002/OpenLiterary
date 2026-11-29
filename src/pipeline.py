@@ -2103,7 +2103,7 @@ class TranslationPipeline:
                 lines.append("| Category | 次数 | 含义 / 建议动作 |\n")
                 lines.append("|---|---:|---|\n")
                 diag_desc = {
-                    "auth": "🔑 认证失败 — 检查 MOARK_API_KEY（旧 TYPESAFE_API_KEY 仅兼容）",
+                    "auth": "🔑 认证失败 — 检查 SYSTEM_ONE_API_KEY（旧 MOARK_API_KEY / TYPESAFE_API_KEY 仅兼容）",
                     "rate_limit": "🚦 速率限制 — 等待或升级配额",
                     "timeout": "⏱️ 超时 — 增加 timeout 或重试",
                     "network": "🌐 网络故障 — 检查 DNS / 防火墙 / 证书",
@@ -2119,7 +2119,7 @@ class TranslationPipeline:
                     lines.append(f"| {cat} | {n} | {desc} |\n")
                 # 健康度判断
                 if diag_counter.get("auth", 0) > 0:
-                    lines.append("\n- 🔴 **认证失败次数 > 0**：检查 .env 中的 MOARK_API_KEY 是否有效（旧 TYPESAFE_API_KEY 仅兼容）\n")
+                    lines.append("\n- 🔴 **认证失败次数 > 0**：检查 .env 中的 SYSTEM_ONE_API_KEY 是否有效（旧 MOARK_API_KEY / TYPESAFE_API_KEY 仅兼容）\n")
                 elif diag_counter.get("network", 0) > total_diag * 0.5:
                     lines.append("\n- 🔴 **网络失败占比 > 50%**：检查 DNS / 防火墙 / 证书（参考 Round 18 Jev 利用率）\n")
                 elif diag_counter.get("rate_limit", 0) > 0:
@@ -3889,6 +3889,26 @@ class TranslationPipeline:
             or latest_event.get("fingerprint")
             or ""
         )
+        if not previous:
+            # Legacy PF events predate the fingerprint field.  Treat the first
+            # observation as a baseline instead of a change: otherwise every
+            # upgraded project spends its bounded rearm budget immediately,
+            # even when no evidence changed at all.
+            append_rescue_event(self._rescue_project_root(), {
+                "chunk_id": chunk_id,
+                "chapter": str(task.get("chapter_id") or self.chapter_id),
+                "stage": str(task.get("state") or ""),
+                "failure_class": failure_class,
+                "reason": "legacy rescue event lacks evidence fingerprint; "
+                          "baseline recorded without consuming rearm budget",
+                "action": "evidence_baseline",
+                "result": "quarantined",
+                "evidence_fingerprint": current,
+            })
+            print(
+                f"🧭 [Rescue] {chunk_id} 旧事件无证据指纹 → 记录基线，不消耗重开预算"
+            )
+            return False
         if previous and previous == current:
             return False
 
@@ -7386,7 +7406,8 @@ def run_final_gate(
                 f"missing={_wf_counts.get('missing', 0)}, "
                 f"extra={_wf_counts.get('extra', 0)}, "
                 f"extra_chapters={_wf_details.get('extra_chapters') or []}; "
-                f"样例={_bad_ids}"
+                f"样例={_bad_ids}（若仅改动 chunker.soft_limit/hard_limit，"
+                "请重新 init 切分后再交付）"
             )
     except Exception as _wf_exc:
         stats["workflow_source"] = {"error": str(_wf_exc)}

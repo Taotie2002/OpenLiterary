@@ -130,6 +130,25 @@ if not logger.handlers:
     logger.addHandler(_h)
 
 
+# Module-level mirrors of src/config.py's effort table.  Keeping them in the
+# snapshot lets the src.config shim serve function-local imports even when the
+# real package is unavailable (explicit builtin/audit mode).  Unknown providers
+# deliberately remain unvalidated, matching Config.resolve_task_model().
+EFFORT_LEVELS_BY_PROVIDER: Dict[str, tuple] = {
+    "minimax": ("low", "medium", "high", "xhigh", "max"),
+    "deepseek": ("none", "low", "high", "xhigh", "max"),
+    "qwen": ("none", "low", "medium", "xhigh"),
+}
+
+
+def effort_provider_of(model_name: str, api_base: str = "") -> Optional[str]:
+    target = f"{model_name or ''} {api_base or ''}".lower()
+    for provider in EFFORT_LEVELS_BY_PROVIDER:
+        if provider in target:
+            return provider
+    return None
+
+
 # 第三方依赖（用 try/except 包装，避免硬依赖）
 # ────────────────────────────────────────────────────────────────────
 try:
@@ -168,6 +187,10 @@ def print_banner():
 
 
 # P4-9: 配置加载适配层（向后兼容旧版 _config 全局）
+class ConfigBootstrapError(RuntimeError):
+    """Import-time configuration failure that must not terminate the host."""
+
+
 _config = None
 _config_source = "builtin"
 _config_load_error = None
@@ -204,11 +227,13 @@ if _config is None:
         print(f"[ERROR] 外部配置加载失败（source={_config_source}）: "
               f"{_config_load_error}", file=sys.stderr)
     if _strict_config or not _allow_builtin:
-        print("[ERROR] 未加载到真实配置；拒绝用 builtin-mock 跑生产。"
-              "仓库模式请从项目根运行并确保 src.config 可导入；"
-              "仅审计/演示快照可显式设 SAGATRANS_ALLOW_BUILTIN=1。",
-              file=sys.stderr)
-        sys.exit(2)
+        _cfg_message = ("[ERROR] 未加载到真实配置；拒绝用 builtin-mock 跑生产。"
+                        "仓库模式请从项目根运行并确保 src.config 可导入；"
+                        "仅审计/演示快照可显式设 SAGATRANS_ALLOW_BUILTIN=1。")
+        if __name__ == "__main__":
+            print(_cfg_message, file=sys.stderr)
+            sys.exit(2)
+        raise ConfigBootstrapError(_cfg_message)
     print("[WARN] 已按 SAGATRANS_ALLOW_BUILTIN=1 使用内建 mock 配置；"
           "该模式不得作为翻译或交付依据。", file=sys.stderr)
 
@@ -1194,7 +1219,10 @@ _SRC_SUBMODULES = {
         "differing_char", "is_plausible_name_variant",
         "_ENTITY_COMMON_CHARS", "_ENTITY_COMMON_WORDS",
     ],
-    "src.config": ["Config", "get_config", "config"],
+    "src.config": [
+        "Config", "get_config", "config",
+        "EFFORT_LEVELS_BY_PROVIDER", "effort_provider_of",
+    ],
     "src.core.scheduler": ["TaskState", "TaskScheduler", "VALID_TRANSITIONS"],
     "src.core.decision_engine": [
         "DecisionLevel", "DecisionEngine", "query_high_confidence_entities",
@@ -1225,6 +1253,25 @@ _SRC_SUBMODULES = {
     "src.agents.rewriter_agent": ["LiteraryRewriterAgent"],
     "src.agents.critic_agent": ["CriticAgent"],
     "src.agents.judge_agent": ["JudgeAgent"],
+    "src.judges.pairwise": [
+        "DIM_POLICY", "_as_fields", "_dim_value", "arbitrate_answers",
+        "evaluate_with_backend", "summarize",
+    ],
+    "src.drift_audit": [
+        "_SENT_RE", "_LITERARY_RE", "_DIALOGUE_RE", "_CHUNK_NUM_RE",
+        "collect_chunk_texts", "chunk_style_metrics", "_mean",
+        "_load_profile_guide", "audit_chapter", "jev_window_check",
+        "summarize_report",
+    ],
+    "src.decision_target_authority_repair": [
+        "DECISION_TARGET_REPAIR_SCHEMA_VERSION", "_PURE_CJK_RE",
+        "_now_iso", "_run_id", "_atomic_json", "_atomic_text",
+        "_target_repair_read_json", "_dtar_read_final_text",
+        "_dtar_source_positive_ids", "_candidate_evidence",
+        "audit_decision_target_repairs", "_sqlite_backup",
+        "apply_decision_target_repairs", "_target_repair_render_markdown",
+        "_render_apply_markdown",
+    ],
     "src.pipeline": ["TranslationPipeline", "consolidate_dirty_chapters", "run_final_gate"],
     "src.task_logging": [
         "CST", "RUN_ID_ENV", "LOG_ENABLED_ENV", "LOG_DIR_ENV", "DEFAULT_LOG_DIR",
@@ -1567,6 +1614,12 @@ def build_section_13() -> str:
         ("pipeline.py", [
             "consolidate_dirty_chapters", "run_final_gate",
         ]),
+        ("drift_audit.py", [
+            "_SENT_RE", "_LITERARY_RE", "_DIALOGUE_RE", "_CHUNK_NUM_RE",
+            "collect_chunk_texts", "chunk_style_metrics", "_mean",
+            "_load_profile_guide", "audit_chapter", "jev_window_check",
+            "summarize_report",
+        ]),
         # Round 130: 单实例守卫（main() 引用，须随 Section 10 一并进入单体）
         ("main.py", [
             "_INSTANCE_LOCK_FD", "_INSTANCE_GUARD_FD", "_MUTATING_COMMANDS", "_SIGINT_WARNED",
@@ -1646,7 +1699,8 @@ def build_section_13() -> str:
                 "term_form_contracts.py",
                 "setup_payoff_audit.py",
                 "style_profiler.py", "query_gold_set.py", "recalibrate.py",
-                "proofread.py", "book_repair.py", "reference_notes.py"):
+                "proofread.py", "book_repair.py", "reference_notes.py",
+                "judges/pairwise.py", "decision_target_authority_repair.py"):
         body = load_module(rel).strip("\n")
         if not body:
             raise SystemExit(f"❌ Section 13.6 空模块: {rel}")

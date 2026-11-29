@@ -23,8 +23,11 @@ def test_translate_book_has_single_python_contract():
 def test_preflight_checks_system_one_dependency_and_key():
     text = _script()
     assert "import typesafe_sdk, httpx2" in text
-    assert "MOARK_API_KEY" in text
-    assert "typesafe.api_key unresolved" in text
+    assert "SYSTEM_ONE_API_KEY" in text
+    assert "LITERAL_TRANSLATOR_API_KEY" in text
+    assert "PRIMARY_API_KEY" in text
+    assert "SECONDARY_API_KEY" in text
+    assert "api_key unresolved" in text
 
 
 def test_shell_and_python_lock_path_can_be_aligned():

@@ -82,14 +82,14 @@ def _target_repair_read_json(path: Path) -> Optional[dict]:
         return None
 
 
-def _read_final_text(output_dir: Path, chapter: str, chunk_id: str) -> str:
+def _dtar_read_final_text(output_dir: Path, chapter: str, chunk_id: str) -> str:
     payload = _target_repair_read_json(Path(output_dir) / chapter / f"{chunk_id}_final.json")
     if not payload:
         return ""
     return body_before_footnotes(payload.get("text"))
 
 
-def _source_positive_ids(tasks: Dict[str, dict], source_key: str) -> set:
+def _dtar_source_positive_ids(tasks: Dict[str, dict], source_key: str) -> set:
     out = set()
     for chunk_id, task in tasks.items():
         if _source_phrase_spans(
@@ -124,7 +124,7 @@ def _candidate_evidence(
            for chunk_id in pending_chunk_ids):
         return None, "candidate_missing_from_pending_final"
 
-    positive_ids = _source_positive_ids(tasks, source_key)
+    positive_ids = _dtar_source_positive_ids(tasks, source_key)
     if len(positive_ids) < 3:
         return None, "insufficient_source_positive_chunks"
     if any(str((tasks.get(chunk_id) or {}).get("state") or "") != "COMPLETED"
@@ -235,7 +235,7 @@ def audit_decision_target_repairs(
         if str(task.get("state") or "") != "COMPLETED":
             continue
         chapter = str(task.get("chapter_id") or str(chunk_id)[:4])
-        corpus[str(chunk_id)] = _read_final_text(
+        corpus[str(chunk_id)] = _dtar_read_final_text(
             out_dir, chapter, str(chunk_id))
 
     all_target_keys = {

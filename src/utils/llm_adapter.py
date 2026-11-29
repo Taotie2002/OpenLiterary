@@ -569,7 +569,7 @@ class OpenAICompatibleAdapter(LLMAdapter):
             return "openai"
         # 其它按 host 分组
         from urllib.parse import urlparse
-        return urlparse(api_base).netloc
+        return urlparse(api_base).hostname or ""
 
     def generate(self, prompt: str, model_name: str, max_tokens: int = 2048, temperature: float = 0.3, **kwargs) -> str:
         effort = kwargs.pop("effort", None)
@@ -653,7 +653,7 @@ class OpenAICompatibleAdapter(LLMAdapter):
                 max_tokens=max_tokens,
                 temperature=temperature,
                 transport_attempt=transport_attempt,
-                extra={"api_base_host": urlparse(self.api_base).netloc},
+                extra={"api_base_host": urlparse(self.api_base).hostname or ""},
             )
 
         for attempt in range(self.max_retries):
@@ -1007,10 +1007,17 @@ def _build_single_client(role_cfg: Dict[str, Any], role: str = "") -> LLMAdapter
         client: LLMAdapter = MockLLMAdapter()
     elif backend in ("openai_api", "ollama", "nim", "mistral", "custom"):
         section = _config.openai_api if hasattr(_config, "openai_api") else {}
+        api_key = role_cfg.get("api_key") or section.get("api_key", "lm-studio")
+        if _config.is_unresolved_api_key(api_key):
+            role_label = str(role or "").strip() or "unknown"
+            raise RuntimeError(
+                f"角色 {role_label} 的 API key 未配置：请在 .env 设置 "
+                f"{_config.api_key_env_hint(role_label)}；config.yaml 中未解析的占位符不会用于请求"
+            )
         # P4-8: 优先读 role_cfg 内的 per-role 超时配置，回退全局 openai_api
         client = OpenAICompatibleAdapter(
             api_base=role_cfg.get("api_base") or section.get("api_base", "http://127.0.0.1:1234/v1"),
-            api_key=role_cfg.get("api_key") or section.get("api_key", "lm-studio"),
+            api_key=api_key,
             max_retries=role_cfg.get("max_retries", section.get("max_retries", 3)),
             retry_delay=role_cfg.get("retry_delay", section.get("retry_delay", 2.0)),
             request_timeout=role_cfg.get("request_timeout", section.get("request_timeout", 300)),

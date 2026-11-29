@@ -120,7 +120,7 @@ class TestJevLayer:
     def test_unavailable_without_key(self, tmp_path, monkeypatch):
         import src.judges.typesafe_backend as tb
 
-        # Round 145: config now resolves MOARK_API_KEY, so "no key" must be
+        # Config resolves role-scoped keys, so "no key" must be
         # simulated at the backend object rather than by deleting one env name.
         backend = tb.FallbackBackend(allow_mock=False)
         backend.primary.api_key = ""

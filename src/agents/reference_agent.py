@@ -256,6 +256,7 @@ class ReferenceAgent:
         attempts: List[Dict[str, Any]],
         data: Optional[Dict[str, Any]],
         model_name: str,
+        diagnostics: Optional[Dict[str, Any]] = None,
     ) -> None:
         if not self._artifact_enabled():
             return
@@ -275,6 +276,8 @@ class ReferenceAgent:
             ),
             "data": data if data is not None else recall_data,
         }
+        if diagnostics:
+            payload["diagnostics"] = diagnostics
         self._atomic_json(confirm_path, payload)
         self._update_confirm_summary(chunk_id, status, attempts, model_name,
                                      recall_path, confirm_path)
@@ -456,7 +459,36 @@ Schema 如下：
             max_chars = int(cfg.get("max_recall_chars", 12000))
         except (TypeError, ValueError):
             max_chars = 12000
-        recall_json = json.dumps(recall_data, ensure_ascii=False, indent=2)[:max_chars]
+        # Compact JSON keeps the whole recall payload valid and leaves more room
+        # for actual candidates.  If it still exceeds the prompt budget, skip the
+        # LLM confirmation instead of slicing the JSON mid-object: the caller
+        # then keeps the untouched high-recall result (fail-open, no data loss).
+        recall_json = json.dumps(
+            recall_data, ensure_ascii=False, separators=(",", ":"))
+        if max_chars > 0 and len(recall_json) > max_chars:
+            refs = recall_data.get("references")
+            ents = recall_data.get("entities")
+            diagnostics = {
+                "truncated": False,
+                "skip_reason": "recall_json_exceeds_budget",
+                "recall_json_chars": len(recall_json),
+                "max_recall_chars": max_chars,
+                "reference_count": len(refs) if isinstance(refs, list) else 0,
+                "entity_count": len(ents) if isinstance(ents, list) else 0,
+            }
+            if persist:
+                self._persist_confirm_artifact(
+                    chunk_id, text_chunk, recall_data,
+                    status="skipped_recall_over_budget", attempts=[],
+                    data=recall_data, model_name=model_name,
+                    diagnostics=diagnostics,
+                )
+            print(
+                f"⚠️ [Reference Agent] {chunk_id} 召回 JSON {len(recall_json)} 字符"
+                f" > 预算 {max_chars}；保留完整召回并跳过二次确认（不截断 JSON）",
+                file=sys.stderr,
+            )
+            return None
         prompt = f"""你是资深文学考据复核员（第二意见）。另一位考据员已对片段做「高召回」初筛，你的任务是复核并定稿。
 
 【原文片段】

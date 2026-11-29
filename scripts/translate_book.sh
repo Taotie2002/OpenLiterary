@@ -425,24 +425,36 @@ check_deps() {
             fi
         fi
 
-        # key 必须能由 .env / config 解析；未解析的 ${MOARK_API_KEY} 不算有效 key。
+        # 所有启用角色的 key 都必须能由 .env / config 解析；未解析的 ${...} 不算有效 key。
         if ! run_cmd "$PYTHON" - <<'PY'
 import sys
-from src.config import Config
+from src.config import Config, api_key_env_hint, is_unresolved_api_key
 
 cfg = Config()
 if str(cfg.llm_backend).lower() == "mock":
     sys.exit(0)
+
+missing = []
+fallback_key = (cfg.openai_api or {}).get("api_key", "lm-studio")
+for role in (cfg.role_models or {}):
+    role_cfg = cfg.get_role_config(str(role)) or {}
+    if role_cfg.get("backend", "openai_api") == "mock":
+        continue
+    key = role_cfg.get("api_key") or fallback_key
+    if is_unresolved_api_key(key):
+        missing.append((str(role), api_key_env_hint(str(role))))
+
 section = cfg.get_section("typesafe") or {}
-if section.get("enabled", True) is False:
-    sys.exit(0)
-key = str(section.get("api_key") or "").strip()
-if not key or (key.startswith("${") and key.endswith("}")):
-    print("typesafe.api_key unresolved", file=sys.stderr)
+if section.get("enabled", True) is not False and is_unresolved_api_key(section.get("api_key")):
+    missing.append(("system_one", api_key_env_hint("system_one")))
+
+if missing:
+    for role, hint in missing:
+        print(f"{role}.api_key unresolved; set {hint}", file=sys.stderr)
     sys.exit(1)
 PY
         then
-            log_err "System One 判断后端未配置：请在 .env 设置 MOARK_API_KEY（或 config typesafe.api_key）"
+            log_err "角色 API key 未配置：请按 .env.example 设置 LITERAL_TRANSLATOR_API_KEY / PRIMARY_API_KEY / SECONDARY_API_KEY / SYSTEM_ONE_API_KEY（旧名仍兼容）"
             exit 1
         fi
     fi

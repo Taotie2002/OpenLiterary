@@ -67,7 +67,7 @@ def normalize_api_root(value: Any) -> str:
 
 def _api_base_host(value: str) -> str:
     try:
-        return urlparse(value or "").netloc
+        return urlparse(value or "").hostname or ""
     except Exception:
         return ""
 
@@ -156,7 +156,7 @@ def classify_backend_error(
             "category": "auth",
             "retryable": False,
             "msg": str(exc)[:200],
-            "action": "check MOARK_API_KEY / legacy TYPESAFE_API_KEY",
+            "action": "check SYSTEM_ONE_API_KEY (legacy MOARK_API_KEY / TYPESAFE_API_KEY)",
         }
     if has_400:
         return {
@@ -170,7 +170,7 @@ def classify_backend_error(
         if isinstance(exc, getattr(sdk, "TypeSafeAuthenticationError", ())):
             return {
                 "category": "auth", "retryable": False,
-                "msg": str(exc)[:200], "action": "check MOARK_API_KEY / legacy TYPESAFE_API_KEY",
+                "msg": str(exc)[:200], "action": "check SYSTEM_ONE_API_KEY (legacy MOARK_API_KEY / TYPESAFE_API_KEY)",
             }
         if isinstance(exc, getattr(sdk, "TypeSafeRateLimitError", ())):
             return {
@@ -342,13 +342,13 @@ class JevBackend(SystemOneBackend):
     ):
         cfg = _load_typesafe_config()
 
-        # Priority: explicit > config (resolved ${MOARK_API_KEY}) > MOARK env >
-        # legacy TYPESAFE_API_KEY.  Config/MOARK must win over the legacy env
-        # name: on this machine TYPESAFE_API_KEY still holds the expired Jev
-        # key, while MOARK_API_KEY is the working d3 credential.
+        # Priority: explicit > config (resolved ${SYSTEM_ONE_API_KEY}) >
+        # SYSTEM_ONE_API_KEY env > legacy MOARK_API_KEY > TYPESAFE_API_KEY.
+        # Config/canonical env must win over legacy names during migration.
         if api_key is None:
             api_key = (
                 _config_text(cfg.get("api_key"))
+                or _config_text(os.environ.get("SYSTEM_ONE_API_KEY"))
                 or _config_text(os.environ.get("MOARK_API_KEY"))
                 or _config_text(os.environ.get("TYPESAFE_API_KEY"))
             )
@@ -381,8 +381,8 @@ class JevBackend(SystemOneBackend):
             from typesafe_sdk import TypeSafeClient
             if not self.api_key:
                 raise RuntimeError(
-                    "System One 后端需要 MOARK_API_KEY（兼容 TYPESAFE_API_KEY）环境变量、"
-                    "config typesafe.api_key，或显式传入"
+                    "System One 后端需要 SYSTEM_ONE_API_KEY（兼容旧名 MOARK_API_KEY / "
+                    "TYPESAFE_API_KEY）环境变量、config typesafe.api_key，或显式传入"
                 )
             # Round 107: keep proxy support.  httpx2 only accepts
             # socks5/socks5h, so normalize the common socks:// spelling.
@@ -981,7 +981,7 @@ class FallbackBackend(SystemOneBackend):
     """三级 fallback 链：MoArk d3 → OpenAICompat → Mock（启发式）
 
     适用场景：
-      - 有 MOARK_API_KEY + 网络可达：MoArk d3 原生
+      - 有 SYSTEM_ONE_API_KEY + 网络可达：System One 原生
       - 无 typesafe API 但有 OpenAI 兼容 LLM：MiniMax / DeepSeek
       - 完全离线或网络中断：Mock 启发式（仅用于架构验证，不保证精度）
     """
@@ -1113,7 +1113,7 @@ class FallbackBackend(SystemOneBackend):
             if self._jev_auth_dead or self._jev_model_dead or self._jev_quota_dead:
                 logger.debug("Jev 跳过：%s", self._jev_disabled_reason or "鉴权/依赖不可用")
             else:
-                logger.debug("Jev 跳过：无 MOARK_API_KEY / TYPESAFE_API_KEY")
+                logger.debug("Jev 跳过：无 SYSTEM_ONE_API_KEY / MOARK_API_KEY / TYPESAFE_API_KEY")
             if self.allow_openai_fallback:
                 # 无 Jev key 时仍可走 OpenAICompat（显式开启）
                 try:

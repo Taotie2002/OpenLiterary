@@ -57,8 +57,12 @@ def main(argv=None) -> int:
                     jev_error = f"{type(e).__name__}: {e}"
                     print(f"⚠️ [jev_pairwise] Jev 不可达: {jev_error}", file=sys.stderr)
             else:
-                jev_error = "no MOARK_API_KEY"
-                print("⚠️ [jev_pairwise] 未配置 MOARK_API_KEY（旧 TYPESAFE_API_KEY 仅兼容）", file=sys.stderr)
+                jev_error = "no SYSTEM_ONE_API_KEY"
+                print(
+                    "⚠️ [jev_pairwise] 未配置 SYSTEM_ONE_API_KEY"
+                    "（旧 MOARK_API_KEY / TYPESAFE_API_KEY 仅兼容）",
+                    file=sys.stderr,
+                )
             if args.require_jev:
                 raise SystemExit(f"❌ --require-jev: Jev 不可用（{jev_error}）")
             if backend.allow_openai_fallback:
