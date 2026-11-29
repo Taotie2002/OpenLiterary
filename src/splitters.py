@@ -14,8 +14,12 @@ import os
 import re
 import sys
 import json
+from collections import Counter
 from pathlib import Path
 from typing import List, Optional, Tuple
+
+
+CHAPTER_STRUCTURE_FILENAME = "chapter_structure.json"
 
 
 # Section 11 — 输入格式适配器 (EpubSplitter / TextSplitter / MdSplitter)
@@ -460,12 +464,177 @@ def _audit_tokens_with_pos(text: str) -> list:
     return [(m.group(0), m.start()) for m in _AUDIT_TOKEN_RE.finditer(text)]
 
 
+def _epub_toc_path_index(book) -> Tuple[dict, dict]:
+    """Return TOC ancestry for anchors and non-anchored documents.
+
+    EPUB navigation is a tree, but ``_epub_extract_chapters`` historically
+    flattened it to leaf titles.  A book whose three Parts each restart at
+    Chapter 1 therefore produced three indistinguishable ``# Chapter 1``
+    headings.  This index keeps the parent labels without changing chapter
+    text or any source-file hash.
+    """
+    anchor_paths: dict = {}
+    href_paths: dict = {}
+
+    def _href_key(href: str) -> Tuple[str, str]:
+        raw = str(href or "").strip()
+        if not raw:
+            return "", ""
+        path, sep, anchor = raw.partition("#")
+        name = path.replace("\\", "/").rsplit("/", 1)[-1]
+        return name, anchor if sep else ""
+
+    def _walk(item, parents: list) -> None:
+        if isinstance(item, tuple):
+            section, children = item
+            title = str(getattr(section, "title", "") or "").strip()
+            href = str(getattr(section, "href", "") or "")
+            name, anchor = _href_key(href)
+            register = anchor_paths if anchor else href_paths
+            key = anchor if anchor else name
+            if key:
+                register.setdefault(key, list(parents))
+            child_parents = list(parents)
+            if title:
+                child_parents.append(title)
+            for child in (children or []):
+                _walk(child, child_parents)
+            return
+        title = str(getattr(item, "title", "") or "").strip()
+        href = str(getattr(item, "href", "") or "")
+        name, anchor = _href_key(href)
+        key = anchor if anchor else name
+        if key:
+            register = anchor_paths if anchor else href_paths
+            register.setdefault(key, list(parents))
+
+    try:
+        toc = list(book.toc or [])
+    except Exception:
+        toc = []
+    for item in toc:
+        _walk(item, [])
+    return anchor_paths, href_paths
+
+
+def _build_chapter_structure_manifest(
+    chapters: list,
+    toc_paths: dict,
+    source_path: str = "",
+) -> dict:
+    """Build the deterministic Part/Chapter hierarchy sidecar."""
+    from datetime import datetime
+
+    rows = []
+    titles = Counter()
+    for chapter_id, markdown in chapters:
+        title = ""
+        for line in str(markdown or "").split("\n")[:10]:
+            value = line.strip()
+            if value.startswith("# "):
+                title = value[2:].strip()
+                break
+        path = [str(x).strip() for x in (toc_paths.get(chapter_id) or [])
+                if str(x).strip()]
+        rows.append({
+            "chapter_id": chapter_id,
+            "title": title,
+            "toc_path": path,
+        })
+        titles[title] += 1
+
+    duplicate_titles = sorted(
+        title for title, count in titles.items() if title and count > 1)
+    missing_paths = [
+        row["chapter_id"] for row in rows
+        if row["title"] in duplicate_titles and not row["toc_path"]
+    ]
+    ambiguous_paths = []
+    for title in duplicate_titles:
+        group = [tuple(row["toc_path"]) for row in rows
+                 if row["title"] == title]
+        if len(set(group)) < len(group):
+            ambiguous_paths.extend(
+                row["chapter_id"] for row in rows
+                if row["title"] == title and tuple(row["toc_path"]) in {
+                    path for path in group if group.count(path) > 1})
+
+    part_keys = []
+    for row in rows:
+        key = tuple(row["toc_path"])
+        if key and key not in part_keys:
+            part_keys.append(key)
+    parts = []
+    for index, key in enumerate(part_keys, 1):
+        parts.append({
+            "index": index,
+            "title": " / ".join(key),
+            "path": list(key),
+            "chapter_ids": [
+                row["chapter_id"] for row in rows
+                if tuple(row["toc_path"]) == key],
+        })
+    chapter_paths = {
+        row["chapter_id"]: row["toc_path"] for row in rows if row["toc_path"]}
+    complete = not missing_paths and not ambiguous_paths
+    return {
+        "schema_version": 1,
+        "generated_at": datetime.now().isoformat(timespec="seconds"),
+        "source_path": str(source_path or ""),
+        "parts": parts,
+        "chapters": rows,
+        "chapter_paths": chapter_paths,
+        "duplicate_chapter_titles": duplicate_titles,
+        "missing_structure_for": missing_paths,
+        "ambiguous_structure_for": sorted(set(ambiguous_paths)),
+        "complete": complete,
+    }
+
+
+def _audit_chapter_structure(chapters: list, chapter_structure: Optional[dict]) -> dict:
+    titles = Counter()
+    chapter_titles = {}
+    for chapter_id, markdown in chapters:
+        title = ""
+        for line in str(markdown or "").split("\n")[:10]:
+            value = line.strip()
+            if value.startswith("# "):
+                title = value[2:].strip()
+                break
+        chapter_titles[chapter_id] = title
+        titles[title] += 1
+    duplicate_titles = sorted(
+        title for title, count in titles.items() if title and count > 1)
+    payload = chapter_structure if isinstance(chapter_structure, dict) else {}
+    raw_paths = payload.get("chapter_paths") if isinstance(payload, dict) else {}
+    paths = raw_paths if isinstance(raw_paths, dict) else {}
+    missing = []
+    collisions = []
+    for title in duplicate_titles:
+        group = [cid for cid, value in chapter_titles.items() if value == title]
+        local_paths = [tuple(paths.get(cid) or []) for cid in group]
+        missing.extend(cid for cid, path in zip(group, local_paths) if not path)
+        if len(set(local_paths)) < len(local_paths):
+            collisions.extend(group)
+    parts = payload.get("parts") if isinstance(payload, dict) else []
+    ok = not missing and not collisions
+    return {
+        "ok": ok,
+        "parts": len(parts or []),
+        "duplicate_chapter_titles": duplicate_titles,
+        "missing_structure_for": sorted(set(missing)),
+        "ambiguous_structure_for": sorted(set(collisions)),
+        "complete": bool(payload.get("complete")) if payload else False,
+    }
+
+
 def run_conversion_audit(
     chapter_sources: dict,
     chapters: list,
     skipped_docs: list,
     output_path,
     threshold: float = _AUDIT_COVERAGE_THRESHOLD,
+    chapter_structure: Optional[dict] = None,
 ) -> dict:
     """转换完整性审计：oracle token 多重集 vs md 产出 token 多重集。
 
@@ -542,7 +711,9 @@ def run_conversion_audit(
 
     overall = (1.0 - total_missing / total_oracle) if total_oracle else 1.0
     min_cov = min((r['coverage'] for r in chapter_results.values()), default=1.0)
-    ok = overall >= threshold and min_cov >= _AUDIT_CHAPTER_FLOOR
+    structure_result = _audit_chapter_structure(chapters, chapter_structure)
+    ok = (overall >= threshold and min_cov >= _AUDIT_CHAPTER_FLOOR
+          and structure_result["ok"])
 
     report = [
         '# 转换完整性审计报告 (T1)',
@@ -551,6 +722,9 @@ def run_conversion_audit(
         f'- 阈值: 全书覆盖率 ≥ {threshold * 100:.1f}%；单章下限 {_AUDIT_CHAPTER_FLOOR * 100:.0f}%',
         f'- 全书覆盖率: {overall * 100:.3f}%',
         f'- 策略豁免 token 数（许可证/目录区域）: {total_whitelisted}',
+        f'- 目录结构: {structure_result["parts"]} 个父级分部；'
+        f'重复叶子标题 {len(structure_result["duplicate_chapter_titles"])} 组',
+        f'- 结构结论: {"✅ 通过" if structure_result["ok"] else "❌ 未通过"}',
         f'- 结论: {"✅ 通过" if ok else "❌ 未通过"}',
         '',
         '## 逐章覆盖率',
@@ -562,6 +736,26 @@ def run_conversion_audit(
         report.append(
             f"| {ch_id} | {r['sources']} | {r['oracle_tokens']} | "
             f"{r['missing']} | {r['coverage'] * 100:.3f}% |")
+
+    report.append('')
+    report.append('## 目录层级完整性')
+    report.append('')
+    if structure_result["duplicate_chapter_titles"]:
+        report.append(
+            '- 重复叶子标题: ' +
+            '、'.join(structure_result["duplicate_chapter_titles"]))
+    else:
+        report.append('- 无重复叶子标题')
+    if structure_result["missing_structure_for"]:
+        report.append(
+            '- ❌ 缺少父级分部: ' +
+            '、'.join(structure_result["missing_structure_for"]))
+    if structure_result["ambiguous_structure_for"]:
+        report.append(
+            '- ❌ 同一分部内仍有重复标题: ' +
+            '、'.join(structure_result["ambiguous_structure_for"]))
+    if structure_result["ok"]:
+        report.append('- ✅ 每个重复叶子标题都有可区分父级；merge 后 H1 唯一')
 
     report.append('')
     report.append(f'## 未覆盖片段 Top-{_AUDIT_MAX_MISSING_SPANS}')
@@ -593,6 +787,7 @@ def run_conversion_audit(
         'overall': overall,
         'chapter_results': chapter_results,
         'missing_spans': missing_spans[:_AUDIT_MAX_MISSING_SPANS],
+        'structure': structure_result,
         'report_path': str(output_path),
     }
 
@@ -600,7 +795,9 @@ def run_conversion_audit(
 def _epub_split_large_doc_by_toc(html_content: str, toc_entries: list, chapter_idx_start: int,
                                  sources_out: Optional[dict] = None,
                                  verse_out: Optional[dict] = None,
-                                 lead_out: Optional[list] = None) -> list:
+                                 lead_out: Optional[list] = None,
+                                 anchor_paths: Optional[dict] = None,
+                                 structure_out: Optional[dict] = None) -> list:
     """
     将单个超大 HTML 文档按 TOC 锚点切分。
     返回 [(chapter_id, markdown), ...]
@@ -680,6 +877,8 @@ def _epub_split_large_doc_by_toc(html_content: str, toc_entries: list, chapter_i
             sources_out[ch_id] = [chunk_html]
         if verse_out is not None:
             verse_out[ch_id] = verse_blocks
+        if structure_out is not None:
+            structure_out[ch_id] = list((anchor_paths or {}).get(anchor_id) or [])
         chapters.append((ch_id, f"# {_normalize_chapter_title(title)}\n\n{text}"))
 
     return chapters
@@ -725,7 +924,8 @@ def _apply_input_repairs(text: str, repairs) -> tuple:
 
 def _epub_extract_chapters(book, sources_out: Optional[dict] = None,
                            skipped_out: Optional[list] = None,
-                           verse_out: Optional[dict] = None) -> list:
+                           verse_out: Optional[dict] = None,
+                           structure_out: Optional[dict] = None) -> list:
     """从 EPUB 提取章节，返回 [(chapter_id, markdown), ...]
 
     sources_out / skipped_out：可选输出（T1 审计用）——每章对应的源
@@ -734,6 +934,7 @@ def _epub_extract_chapters(book, sources_out: Optional[dict] = None,
     """
     chapters = []
     chapter_idx = 0
+    anchor_paths, href_paths = _epub_toc_path_index(book)
 
     toc_entries = []
     try:
@@ -777,6 +978,9 @@ def _epub_extract_chapters(book, sources_out: Optional[dict] = None,
                 sources_out[ch_id] = [html_content]
             if verse_out is not None:
                 verse_out[ch_id] = verse_blocks
+            if structure_out is not None:
+                name = str(item.get_name() or "").replace("\\", "/").rsplit("/", 1)[-1]
+                structure_out[ch_id] = list(href_paths.get(name) or [])
             chapters.append((ch_id, f"# {_normalize_chapter_title(title)}\n\n{text}"))
             continue
 
@@ -784,7 +988,9 @@ def _epub_extract_chapters(book, sources_out: Optional[dict] = None,
         sub_chapters = _epub_split_large_doc_by_toc(html_content, toc_entries, chapter_idx,
                                                     sources_out=sources_out,
                                                     verse_out=verse_out,
-                                                    lead_out=lead_box)
+                                                    lead_out=lead_box,
+                                                    anchor_paths=anchor_paths,
+                                                    structure_out=structure_out)
         if sub_chapters:
             if lead_box and chapters:
                 lead = lead_box[0]
@@ -809,6 +1015,9 @@ def _epub_extract_chapters(book, sources_out: Optional[dict] = None,
                 sources_out[ch_id] = [html_content]
             if verse_out is not None:
                 verse_out[ch_id] = verse_blocks
+            if structure_out is not None:
+                name = str(item.get_name() or "").replace("\\", "/").rsplit("/", 1)[-1]
+                structure_out[ch_id] = list(href_paths.get(name) or [])
             chapters.append((ch_id, f"# {_normalize_chapter_title(title)}\n\n{text}"))
 
     return chapters
@@ -836,6 +1045,8 @@ class EpubSplitter:
         self._chapter_sources: dict = {}
         self._skipped_docs: list = []
         self._chapter_verse: dict = {}
+        self._chapter_toc_paths: dict = {}
+        self.chapter_structure: dict = {}
         self.verse_manifest: dict = {}
         self.audit_result: dict = {}
         self._excluded_ids: set = set()
@@ -860,15 +1071,18 @@ class EpubSplitter:
             self.load()
         self.chapters = _epub_extract_chapters(
             self.book, sources_out=self._chapter_sources, skipped_out=self._skipped_docs,
-            verse_out=self._chapter_verse)
+            verse_out=self._chapter_verse,
+            structure_out=self._chapter_toc_paths)
         self._apply_input_prep()
         if not self.chapters:
             _splitter_log_warn("未提取到任何章节内容")
         else:
             _splitter_log_ok(f"共提取 {len(self.chapters)} 章")
-            self._validate_split()
             _kept = [(cid, md) for cid, md in self.chapters
                      if cid not in self._excluded_ids]
+            self.chapter_structure = _build_chapter_structure_manifest(
+                _kept, self._chapter_toc_paths, source_path=str(self.epub_path))
+            self._validate_split()
             self.verse_manifest = _build_verse_manifest(_kept, self._chapter_verse)
             n_verse = sum(len(v or []) for v in (self.verse_manifest.get('chapters') or {}).values())
             if n_verse:
@@ -922,6 +1136,7 @@ class EpubSplitter:
             self.audit_result = run_conversion_audit(
                 self._chapter_sources, self.chapters, self._skipped_docs,
                 self.output_dir / "_conversion_audit.md",
+                chapter_structure=self.chapter_structure,
             )
             if self.audit_result["ok"]:
                 _splitter_log_ok(
@@ -1012,6 +1227,18 @@ class EpubSplitter:
             encoding='utf-8'
         )
         _splitter_log_info(f"汇总: {summary}")
+
+        structure_file = self.output_dir / CHAPTER_STRUCTURE_FILENAME
+        structure_payload = self.chapter_structure or _build_chapter_structure_manifest(
+            [(ch_id, Path(path).read_text(encoding="utf-8")) for ch_id, path in pairs],
+            self._chapter_toc_paths,
+            source_path=str(self.epub_path),
+        )
+        structure_file.write_text(
+            json.dumps(structure_payload, ensure_ascii=False, indent=2) + "\n",
+            encoding='utf-8')
+        _splitter_log_info(
+            f"章节结构: {structure_file}（{len(structure_payload.get('parts') or [])} 个分部）")
 
         if self.verse_manifest:
             manifest_file = self.output_dir / "verse_manifest.json"

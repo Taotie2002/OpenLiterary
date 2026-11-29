@@ -225,6 +225,9 @@ pipeline:
     max_targeted_attempts: 2
     max_full_requeues: 1
     chapter_budget_seconds: 1800
+    # 预算耗尽后，若源文/中间稿/Critic 报告/实体权威/规则版本发生变化，
+    # 自动重开一轮；同一证据快照绝不重复重开，且总次数受限。
+    max_evidence_rearms: 2
 
   # tools/probe_llm_efforts.py 的探测结果；pipeline 只读，过期则忽略。
   model_probe:

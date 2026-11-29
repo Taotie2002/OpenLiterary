@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 
 from src.core.scheduler import TaskScheduler
 from src.pipeline import consolidate_dirty_chapters
@@ -18,7 +19,16 @@ def _mk_project(tmp_path, rows):
             (cid, chapter, "source " + cid, state),
         )
     sched.conn.commit()
-    (db_dir / "decision_db.sqlite").touch()
+    decision = sqlite3.connect(str(db_dir / "decision_db.sqlite"))
+    decision.execute(
+        "CREATE TABLE entity_registry (id INTEGER PRIMARY KEY, "
+        "canonical_name TEXT, source_names TEXT, variant_names TEXT, "
+        "quarantined_names TEXT, confidence TEXT, pending_review INTEGER)")
+    decision.execute(
+        "CREATE TABLE decision_db (id INTEGER PRIMARY KEY, source_key TEXT, "
+        "translation TEXT, locked INTEGER, reason TEXT)")
+    decision.commit()
+    decision.close()
     return sched
 
 
@@ -165,6 +175,8 @@ def test_interrupted_active_stage_is_resumable_by_consolidate(tmp_path):
         confirmed_term_applier=lambda: {"ok": True, "counts": {}},
         completed_name_applier=lambda: {"ok": True, "counts": {}},
         term_contract_applier=lambda: {"ok": True, "counts": {}},
+        article_alias_applier=lambda: {
+            "ok": True, "counts": {}, "blocked_candidates": []},
     )
 
     assert events == ["pipeline:ch01", "resume:ch01"]
@@ -244,3 +256,84 @@ def test_article_alias_blocker_queues_only_source_positive_chunk(tmp_path):
     assert article_calls == ["audit", "audit"]
     assert sched.get_task("ch01_chunk001")["state"] == "COMPLETED"
     assert result["converged"] is True
+
+
+def test_pending_reconcile_after_rerun_is_rescanned_and_converges(tmp_path):
+    sched = _mk_project(tmp_path, [
+        ("ch01_chunk000", "ch01", "DIRTY"),
+    ])
+    pending_calls = []
+    pipeline_calls = []
+
+    def pending():
+        pending_calls.append("pending")
+        if len(pending_calls) == 2:
+            # The rerun just completed the chunk.  Reconciliation discovers
+            # that its final still misses a Decision target and marks it dirty.
+            _set_state(sched, "ch01_chunk000", "DIRTY")
+            return {"ok": True, "after_counts": {}}
+        return {"ok": True, "after_counts": {}}
+
+    def handler(chapter_id):
+        pipeline_calls.append(chapter_id)
+        _set_state(sched, "ch01_chunk000", "COMPLETED")
+        return True
+
+    result = consolidate_dirty_chapters(
+        project_root=tmp_path,
+        max_rounds=3,
+        pipeline_factory=_factory(handler, []),
+        pending_applier=pending,
+        run_name_only=False,
+        run_confirmed_term_repair=False,
+        run_completed_name_repair=False,
+        run_term_contracts=False,
+        run_article_alias_repair=False,
+        run_name_authority_align=False,
+    )
+
+    assert result["converged"] is True
+    assert result["rounds"] == 2
+    assert result["rerun"] == ["ch01_chunk000", "ch01_chunk000"]
+    assert result["remaining"] == {}
+    assert pipeline_calls == ["ch01", "ch01"]
+    assert [p["stage"] for p in result["pending_reconcile"]] == [
+        "before_name_only", "after_rerun", "after_rerun_round_2"]
+    assert sched.get_task("ch01_chunk000")["state"] == "COMPLETED"
+
+
+def test_pending_reconcile_repeated_dirty_exhausts_rounds_without_false_green(tmp_path):
+    sched = _mk_project(tmp_path, [
+        ("ch01_chunk000", "ch01", "DIRTY"),
+    ])
+    pending_calls = []
+
+    def pending():
+        pending_calls.append("pending")
+        if len(pending_calls) > 1:
+            _set_state(sched, "ch01_chunk000", "DIRTY")
+        return {"ok": True, "after_counts": {}}
+
+    def handler(chapter_id):
+        _set_state(sched, "ch01_chunk000", "COMPLETED")
+        return True
+
+    result = consolidate_dirty_chapters(
+        project_root=tmp_path,
+        max_rounds=2,
+        pipeline_factory=_factory(handler, []),
+        pending_applier=pending,
+        run_name_only=False,
+        run_confirmed_term_repair=False,
+        run_completed_name_repair=False,
+        run_term_contracts=False,
+        run_article_alias_repair=False,
+        run_name_authority_align=False,
+    )
+
+    assert result["converged"] is False
+    assert result["rounds"] == 2
+    assert result["remaining"] == {"ch01": ["ch01_chunk000"]}
+    assert sched.get_task("ch01_chunk000")["state"] == "DIRTY"
+    assert [p["stage"] for p in result["pending_reconcile"]] == [
+        "before_name_only", "after_rerun", "after_rerun_round_2"]

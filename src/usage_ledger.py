@@ -566,13 +566,27 @@ def reconcile_usage_ledger(
                         ("run_id", run_id)):
         if value and not _USAGE_SCOPE_ID_RE.fullmatch(value):
             raise ValueError(f"非法 {name}: {value!r}")
-    records, stats = read_usage_ledger(path)
+    all_records, stats = read_usage_ledger(path)
     records = [
-        row for row in records
+        row for row in all_records
         if _usage_matches_filters(
             row, run_id=run_id, chapter_id=chapter_id, chunk_id=chunk_id,
         )
     ]
+    # Some legitimate recalibration paths execute System One before attaching
+    # chapter/chunk scope.  Keep those rows available for logical-ID matching;
+    # they cannot be credited unless a critic report names the exact ID.
+    if chapter_id or chunk_id:
+        seen_call_uids = {str(r.get("call_uid") or "") for r in records}
+        for row in all_records:
+            if str(row.get("backend") or "") != "typesafe_system_one":
+                continue
+            if str(row.get("chunk_id") or ""):
+                continue
+            uid = str(row.get("call_uid") or "")
+            if uid and uid not in seen_call_uids:
+                records.append(row)
+                seen_call_uids.add(uid)
     failures: List[str] = []
     warnings: List[str] = []
     if stats.get("malformed"):
@@ -592,9 +606,13 @@ def reconcile_usage_ledger(
         failures.append(f"成功调用中有 {len(missing_usage)} 条缺少 provider usage")
 
     by_chunk: Dict[str, List[Dict[str, Any]]] = {}
+    by_logical_id: Dict[str, List[Dict[str, Any]]] = {}
     for row in provider_rows:
         if str(row.get("backend") or "") != "typesafe_system_one":
             continue
+        logical_id = str(row.get("logical_call_id") or "")
+        if logical_id:
+            by_logical_id.setdefault(logical_id, []).append(row)
         row_chunk_id = str(row.get("chunk_id") or "")
         if row_chunk_id:
             by_chunk.setdefault(row_chunk_id, []).append(row)
@@ -627,7 +645,7 @@ def reconcile_usage_ledger(
         if expected_logical_id:
             critic_identified_reports += 1
         rows = by_chunk.get(report_chunk_id) or []
-        if not rows:
+        if not rows and not expected_logical_id:
             warnings.append(f"{report_chunk_id}: ledger 无当前可核对的 System One 记录")
             continue
         if not expected_logical_id:
@@ -640,7 +658,17 @@ def reconcile_usage_ledger(
             r for r in rows
             if str(r.get("logical_call_id") or "") == logical_id
         ]
+        # Consolidate/recalibrate paths can execute a critic batch under a
+        # stable logical_call_id before the per-chunk usage scope is attached.
+        # The logical ID is unique and is exactly what the report records, so
+        # it is stronger evidence than the row's optional chunk attribution.
         if not group:
+            group = list(by_logical_id.get(logical_id) or [])
+        if not group:
+            if not rows:
+                warnings.append(
+                    f"{report_chunk_id}: ledger 无当前可核对的 System One 记录")
+                continue
             warnings.append(
                 f"{report_chunk_id}: critic 报告标记的 logical_call_id 不在账本中"
                 f"（{logical_id or 'empty'}）"

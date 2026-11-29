@@ -196,7 +196,8 @@ _INSTANCE_GUARD_FD: Optional[int] = None
 
 _MUTATING_COMMANDS = {"pipeline", "init", "split", "style-profile", "story-graph",
                       "golden", "golden-gate",
-                      "consolidate", "finalize", "notes-normalize", "requeue",
+                      "consolidate", "finalize", "notes-normalize",
+                      "reference-notes", "requeue",
                       "rescue", "qa-report", "recalibrate-critic", "proofread",
                       "book-repair", "book-link-audit", "name-authority-align",
                       "decision-authority-align",
@@ -364,8 +365,8 @@ def main():
     import argparse
     parser = argparse.ArgumentParser(description="SagaTrans — AI 文学语义编译系统")
     parser.add_argument("command", nargs="?", default="pipeline",
-                        choices=["pipeline", "init", "golden", "golden-gate", "memory", "debug", "split", "consistency", "consolidate", "finalize", "lint", "gate", "style-profile", "story-graph", "story-graph-query", "setup-payoff-audit", "drift-audit", "notes-normalize", "proofread", "book-repair", "book-link-audit", "pending-reconcile", "name-only-fastpath", "completed-name-repair", "confirmed-term-drift-repair", "name-authority-audit", "name-authority-align", "decision-authority-align", "decision-target-authority-repair", "locked-target-authority-repair", "term-form-audit", "locked-target-authority-audit", "term-form-contract", "query-gold-set", "reference-repair", "requeue", "rescue", "qa-report", "recalibrate-critic", "usage-report", "usage-reconcile"],
-                        help="执行命令: pipeline (默认), init, golden, golden-gate, memory, debug, split, consistency, consolidate, finalize, lint, gate, style-profile, story-graph, story-graph-query, setup-payoff-audit, drift-audit, notes-normalize, proofread, book-repair, book-link-audit, pending-reconcile, name-only-fastpath, completed-name-repair, confirmed-term-drift-repair, name-authority-audit, name-authority-align, decision-authority-align, decision-target-authority-repair, locked-target-authority-repair, term-form-audit, locked-target-authority-audit, term-form-contract, query-gold-set, reference-repair, requeue, rescue, qa-report, recalibrate-critic, usage-report, usage-reconcile")
+                        choices=["pipeline", "init", "golden", "golden-gate", "memory", "debug", "split", "consistency", "consolidate", "finalize", "lint", "gate", "style-profile", "story-graph", "story-graph-query", "setup-payoff-audit", "drift-audit", "notes-normalize", "reference-notes", "proofread", "book-repair", "book-link-audit", "pending-reconcile", "name-only-fastpath", "completed-name-repair", "confirmed-term-drift-repair", "name-authority-audit", "name-authority-align", "decision-authority-align", "decision-target-authority-repair", "locked-target-authority-repair", "term-form-audit", "locked-target-authority-audit", "term-form-contract", "query-gold-set", "reference-repair", "requeue", "rescue", "qa-report", "recalibrate-critic", "usage-report", "usage-reconcile"],
+                        help="执行命令: pipeline (默认), init, golden, golden-gate, memory, debug, split, consistency, consolidate, finalize, lint, gate, style-profile, story-graph, story-graph-query, setup-payoff-audit, drift-audit, notes-normalize, reference-notes, proofread, book-repair, book-link-audit, pending-reconcile, name-only-fastpath, completed-name-repair, confirmed-term-drift-repair, name-authority-audit, name-authority-align, decision-authority-align, decision-target-authority-repair, locked-target-authority-repair, term-form-audit, locked-target-authority-audit, term-form-contract, query-gold-set, reference-repair, requeue, rescue, qa-report, recalibrate-critic, usage-report, usage-reconcile")
     parser.add_argument("--chapter", default="ch01", help="章节 ID (默认: ch01)")
     parser.add_argument("--chapters", default=None,
                         help="style-profile 命令：抽样章节，逗号分隔（默认均匀抽 5 章）")
@@ -443,13 +444,13 @@ def main():
     parser.add_argument("--min-chapter-size", type=int, default=1000,
                         help="split 命令：短于此字数的章节会被合并到下一章（默认 1000）")
     parser.add_argument("--apply", action="store_true",
-                        help="consistency / notes-normalize / proofread / book-repair / reference-repair：执行自动修正；book-repair 只做有 source/raw/literary 证据的确定性修复")
+                        help="consistency / notes-normalize / proofread / book-repair / reference-notes / reference-repair：执行自动修正；book-repair 只做有 source/raw/literary 证据的确定性修复")
     parser.add_argument("--safe-only", action="store_true",
                         help="pending-reconcile --apply：只消费 satisfied / 已 DIRTY 的 covered，outstanding 一律保留且不触发 DIRTY")
     parser.add_argument("--locked-target-only", action="store_true",
                         help="pending-reconcile --apply：只把 locked_decision_target_missing 行转 DIRTY，其余行全部保留")
     parser.add_argument("--verify", action="store_true",
-                        help="book-repair：只复核当前 final 与修复 manifest，不写正文")
+                        help="book-repair：复核 final 与修复 manifest；reference-notes：notes-normalize 后只刷新并核验覆盖报告，不写正文")
     parser.add_argument("--window", type=int, default=None,
                         help="drift-audit 命令：滑动窗口大小（默认 config.pipeline.drift_audit.window=5）")
     parser.add_argument("--jev", action="store_true",
@@ -1770,6 +1771,34 @@ def main():
             print(f"notes-normalize: files={_nn_stats.get('files', 0)} "
                   f"changed={_nn_stats.get('changed', 0)} → {_nn_res.get('report', '')}")
             sys.exit(0)
+        elif args.command == "reference-notes":
+            try:
+                from src.reference_notes import materialize_reference_notes_outputs
+            except ImportError:
+                # Integrated snapshot: the function is defined in the same
+                # module namespace, but the generated src.* shim may be a
+                # placeholder without attrs.
+                materialize_reference_notes_outputs = globals().get(
+                    "materialize_reference_notes_outputs")
+                if materialize_reference_notes_outputs is None:
+                    raise
+            _rn_root = Path(__file__).resolve().parent.parent
+            _rn_res = materialize_reference_notes_outputs(
+                project_root=_rn_root,
+                output_dir=_rn_root / "output",
+                apply=bool(args.apply),
+                verify_only=bool(args.verify),
+                json_out=(Path(args.json_out).expanduser()
+                          if args.json_out else None),
+            )
+            print(f"reference-notes: status={_rn_res.get('status', '')} "
+                  f"inserted={_rn_res.get('inserted', 0)} "
+                  f"existing={_rn_res.get('existing', 0)} "
+                  f"not_found={_rn_res.get('not_found', 0)}")
+            if _rn_res.get("report_md"):
+                print(f"  报告: {_rn_res.get('report_md')}")
+            sys.exit(0 if _rn_res.get("status") not in {
+                "merged_missing", "decision_db_missing", "coverage_incomplete"} else 1)
         elif args.command == "proofread":
             from src.proofread import proofread_book
             _pr_res = proofread_book(

@@ -65,20 +65,110 @@ YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 NC='\033[0m' # No Color
 
+_now_ts() {
+    TZ=Asia/Shanghai date '+%Y-%m-%dT%H:%M:%S+08:00'
+}
+
+_is_chrome_line() {
+    # Decorative/program-description lines are intentionally left unstamped:
+    # logo, product title, module summary, usage, blank separators.
+    local line="$1"
+    [[ -z "${line//[[:space:]]/}" ]] && return 0
+    [[ "$line" == *"SagaTrans — AI 文学语义编译系统"* ]] && return 0
+    [[ "$line" =~ ^[[:space:]]*共[[:space:]]+[0-9]+[[:space:]]+个模块 ]] && return 0
+    [[ "$line" == *"散装 src/ 聚合 | 全量代码审计快照"* ]] && return 0
+    [[ "$line" == *"_____                  ______"* ]] && return 0
+    [[ "$line" == *"/ ___/____ _____ _____ /_  __/"* ]] && return 0
+    [[ "$line" == *'__ `/ __ `/ __'* ]] && return 0
+    [[ "$line" == *"___/ / /_/ / /_/ / /_/ // / / /"* ]] && return 0
+    [[ "$line" =~ ^[[:space:]]*/____/ ]] && return 0
+    [[ "$line" == usage:* ]] && return 0
+    return 1
+}
+
+plain_info() {
+    # Program chrome and interactive questions: no timestamp, no run-log noise.
+    local rendered line
+    rendered=$(printf '%b' "$*")
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        printf '%s\n' "$line" >&2
+    done <<< "$rendered"
+}
+
+_stamp_stream() {
+    # Timestamp effective output lines received on stdin. Decorative/help
+    # lines stay raw. Optional $1 appends the same stream to a run log.
+    local log_path="${1:-}"
+    local line ts log_dir
+    if [[ -n "$log_path" ]]; then
+        log_dir=$(dirname "$log_path")
+        [[ -d "$log_dir" ]] || mkdir -p "$log_dir"
+    fi
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if _is_chrome_line "$line"; then
+            printf '%s\n' "$line"
+        else
+            ts=$(_now_ts)
+            printf '[%s] %s\n' "$ts" "$line"
+        fi
+        if [[ -n "$log_path" ]]; then
+            if _is_chrome_line "$line"; then
+                printf '%s\n' "$line" >> "$log_path"
+            else
+                printf '[%s] %s\n' "$ts" "$line" >> "$log_path"
+            fi
+        fi
+    done
+}
+
 _task_log_write() {
     # Shell messages are not children of run_cmd; append them directly so the
-    # run .log has one timestamped line for every human-facing message.
+    # run .log also has one timestamped line for every human-facing message.
+    local ts="$1" text="$2"
     if [[ -n "${SAGATRANS_RUN_LOG:-}" ]]; then
-        local ts
-        ts=$(TZ=Asia/Shanghai date '+%Y-%m-%dT%H:%M:%S.%3N+08:00')
-        printf '[%s] %s\n' "$ts" "$*" >> "$SAGATRANS_RUN_LOG"
+        local log_dir rendered line
+        log_dir=$(dirname "$SAGATRANS_RUN_LOG")
+        [[ -d "$log_dir" ]] || mkdir -p "$log_dir"
+        rendered=$(printf '%b' "$text")
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            if [[ -n "$line" ]]; then
+                printf '[%s] %s\n' "$ts" "$line" >> "$SAGATRANS_RUN_LOG"
+            else
+                printf '\n' >> "$SAGATRANS_RUN_LOG"
+            fi
+        done <<< "$rendered"
     fi
 }
 
-log_info() { _task_log_write "[INFO] $*"; echo -e "${BLUE}[INFO]${NC} $*" >&2; }
-log_ok()   { _task_log_write "[OK] $*"; echo -e "${GREEN}[OK]${NC} $*" >&2; }
-log_warn() { _task_log_write "[WARN] $*"; echo -e "${YELLOW}[WARN]${NC} $*" >&2; }
-log_err()  { _task_log_write "[ERR] $*"; echo -e "${RED}[ERR]${NC} $*" >&2; }
+_screen_write() {
+    # Keep the raw line beginning with '[' (timestamp before ANSI color) so
+    # downstream terminal capture and line-prefix checks remain deterministic.
+    local ts="$1" color="$2" text="$3"
+    local rendered line
+    rendered=$(printf '%b' "$text")
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ -n "$line" ]]; then
+            printf '[%s] %b%s%b\n' "$ts" "$color" "$line" "$NC" >&2
+        else
+            printf '\n' >&2
+        fi
+    done <<< "$rendered"
+}
+
+_log_emit() {
+    local color="$1" level="$2"
+    shift 2
+    local ts message
+    ts=$(_now_ts)
+    message="[$level] $*"
+    _task_log_write "$ts" "$message"
+    _screen_write "$ts" "$color" "$message"
+}
+
+log_info() { _log_emit "$BLUE" "INFO" "$@"; }
+log_ok()   { _log_emit "$GREEN" "OK" "$@"; }
+log_warn() { _log_emit "$YELLOW" "WARN" "$@"; }
+log_err()  { _log_emit "$RED" "ERR" "$@"; }
 
 # ===========================
 # Ctrl+C 防误触（Round 141）
@@ -120,8 +210,12 @@ run_cmd() {
             rc=1
         fi
     else
-        "$@"
-        rc=$?
+        # tee is the normal path; this fallback still stamps screen lines and
+        # the run log so a missing/broken helper cannot silently drop the
+        # timestamp contract.
+        "$@" 2>&1 | _stamp_stream "${SAGATRANS_RUN_LOG:-}"
+        local -a _pipe_status=("${PIPESTATUS[@]}")
+        rc="${_pipe_status[0]:-1}"
     fi
     set -e
     PY_CHILD_ACTIVE=0
@@ -287,7 +381,7 @@ check_deps() {
     # 核心依赖（安装到同一个解释器，绝不依赖 PATH 上另一个 pip）
     if ! "$PYTHON" -c "import yaml, requests, psutil, json_repair" 2>/dev/null; then
         log_warn "缺少核心依赖，尝试安装..."
-        "$PYTHON" -m pip install -q -r requirements-core.txt || {
+        run_cmd "$PYTHON" -m pip install -q -r requirements-core.txt || {
             log_err "核心依赖安装失败：$PYTHON -m pip install -r requirements-core.txt"
             exit 1
         }
@@ -308,7 +402,7 @@ check_deps() {
     done
     if [[ -n "$proxy_url" ]] && ! "$PYTHON" -c "import socks" 2>/dev/null; then
         log_warn "检测到 SOCKS 代理，但当前解释器缺少 PySocks；尝试安装..."
-        "$PYTHON" -m pip install -q 'PySocks>=1.7.1' || true
+        run_cmd "$PYTHON" -m pip install -q 'PySocks>=1.7.1' || true
         if ! "$PYTHON" -c "import socks" 2>/dev/null; then
             log_err "SOCKS 代理依赖缺失：$PYTHON"
             log_err "请执行：$PYTHON -m pip install 'PySocks>=1.7.1'"
@@ -321,7 +415,7 @@ check_deps() {
     if [[ "$DRY_RUN" != "true" && "$MERGE_ONLY" != "true" ]]; then
         if ! "$PYTHON" -c "import typesafe_sdk, httpx2" 2>/dev/null; then
             log_warn "缺少 System One 判断后端依赖，尝试安装..."
-            "$PYTHON" -m pip install -q -r requirements-core.txt || {
+            run_cmd "$PYTHON" -m pip install -q -r requirements-core.txt || {
                 log_err "System One 依赖安装失败：$PYTHON -m pip install -r requirements-core.txt"
                 exit 1
             }
@@ -332,7 +426,7 @@ check_deps() {
         fi
 
         # key 必须能由 .env / config 解析；未解析的 ${MOARK_API_KEY} 不算有效 key。
-        if ! "$PYTHON" - <<'PY'
+        if ! run_cmd "$PYTHON" - <<'PY'
 import sys
 from src.config import Config
 
@@ -357,7 +451,7 @@ PY
     if [[ "$SKIP_EPUB_CONVERT" != "true" ]]; then
         "$PYTHON" -c "import ebooklib, bs4, lxml" 2>/dev/null || {
             log_warn "缺少 EPUB 依赖，尝试安装..."
-            "$PYTHON" -m pip install -q ebooklib beautifulsoup4 lxml
+            run_cmd "$PYTHON" -m pip install -q ebooklib beautifulsoup4 lxml
         }
     fi
 
@@ -381,16 +475,28 @@ convert_epub() {
     assert_instance_lock_intact
     mkdir -p "$PROJECT_ROOT/$CHAPTERS_DIR"
 
-    # 使用聚合脚本的 split 子命令（支持 EPUB/TXT/MD 自动识别）
-    mapfile -t generated < <(cd "$PROJECT_ROOT" && "$PYTHON" -m src.translator_agent split \
+    # 使用聚合脚本的 split 子命令（支持 EPUB/TXT/MD 自动识别）。stdout 与
+    # stderr 先落到同步临时文件；不能在命令结束后留下异步 process
+    # substitution，否则最后几行诊断可能晚于脚本退出。
+    local split_stdout split_stderr rc
+    split_stdout=$(mktemp "/tmp/sagatrans-split-out.XXXXXX")
+    split_stderr=$(mktemp "/tmp/sagatrans-split-err.XXXXXX")
+    rc=0
+    (cd "$PROJECT_ROOT" && "$PYTHON" -m src.translator_agent split \
         --input "$EPUB_FILE" \
         --input-dir "$PROJECT_ROOT/$CHAPTERS_DIR" \
         --input-format auto \
         --chapter-size 5000 \
-        --min-chapter-size 1000) || {
+        --min-chapter-size 1000) >"$split_stdout" 2>"$split_stderr" || rc=$?
+    _stamp_stream < "$split_stderr" >&2
+    rm -f -- "$split_stderr"
+    if [[ $rc -ne 0 ]]; then
+        rm -f -- "$split_stdout"
         log_err "切分失败"
         exit 1
-    }
+    fi
+    mapfile -t generated < "$split_stdout"
+    rm -f -- "$split_stdout"
 
     if [[ ${#generated[@]} -eq 0 ]]; then
         log_err "未生成任何章节文件"
@@ -479,7 +585,7 @@ prompt_merge_on_failure() {
         if [[ ! -t 0 ]]; then
             log_warn "检测到非交互式环境，自动合并已完成章节。"
         else
-            log_info "是否合并已完成的章节？(y/N)"
+            plain_info "是否合并已完成的章节？(y/N)"
             local response=""
             read -r response || true
             if [[ ! "$response" =~ ^[Yy]$ ]]; then
@@ -550,11 +656,24 @@ chapter_title() {
 book_output_path() {
     # 成品主文件名由统一解析器决定（中文书名.md；无中文题名时回退旧名）。
     local prefer_existing="${1:-false}"
+    local out_file err_file rc output
+    out_file=$(mktemp "/tmp/sagatrans-bookpath-out.XXXXXX")
+    err_file=$(mktemp "/tmp/sagatrans-bookpath-err.XXXXXX")
+    rc=0
     (
         cd "$PROJECT_ROOT" || exit 1
         "$PYTHON" -c 'import sys; from src.book_lint import resolve_book_output_path; print(resolve_book_output_path(project_root=sys.argv[1], output_dir=sys.argv[2], prefer_existing=(sys.argv[3] == "true")))' \
             "$PROJECT_ROOT" "$PROJECT_ROOT/$OUTPUT_DIR" "$prefer_existing"
-    )
+    ) >"$out_file" 2>"$err_file" || rc=$?
+    _stamp_stream < "$err_file" >&2
+    rm -f -- "$err_file"
+    if [[ $rc -ne 0 ]]; then
+        rm -f -- "$out_file"
+        return $rc
+    fi
+    output=$(cat "$out_file")
+    rm -f -- "$out_file"
+    printf '%s\n' "$output"
 }
 
 profile_schema_version() {
@@ -863,6 +982,28 @@ reset_state() {
 
     log_info "清空历史状态..."
 
+    # reset 会删除整个 output/（含当前 run log）。当前运行的日志不是历史
+    # 翻译产物，先快照到仓库外，清空后再恢复，保证 reset 事件与前半段日志
+    # 仍能被本次 run 的封存哈希覆盖。
+    local run_log_snapshot=""
+    if [[ -n "${SAGATRANS_RUN_LOG:-}" && -f "$SAGATRANS_RUN_LOG" ]]; then
+        # 固定放 /tmp：TMPDIR 可能被调用方指到 project/output 内。
+        run_log_snapshot=$(mktemp "/tmp/sagatrans-reset-runlog.XXXXXX")
+        if ! cp -- "$SAGATRANS_RUN_LOG" "$run_log_snapshot"; then
+            rm -f -- "$run_log_snapshot"
+            log_err "reset 中止：当前 run log 快照复制失败"
+            exit 1
+        fi
+        local source_log_bytes snapshot_bytes
+        source_log_bytes=$(wc -c < "$SAGATRANS_RUN_LOG")
+        snapshot_bytes=$(wc -c < "$run_log_snapshot")
+        if [[ "$source_log_bytes" -ne "$snapshot_bytes" ]]; then
+            rm -f -- "$run_log_snapshot"
+            log_err "reset 中止：run log 快照字节数不一致 ($source_log_bytes != $snapshot_bytes)"
+            exit 1
+        fi
+    fi
+
     rm -rf "$PROJECT_ROOT/db/workflow.db" "$PROJECT_ROOT/db/workflow.db-shm" "$PROJECT_ROOT/db/workflow.db-wal"
     rm -rf "$PROJECT_ROOT/db/decision_db.sqlite" "$PROJECT_ROOT/db/decision_db.sqlite-shm" "$PROJECT_ROOT/db/decision_db.sqlite-wal"
     # verse chunk 标签（db/chunk_tags.json）是作品级状态，旧书残留会污染新书 verse 通道
@@ -872,6 +1013,15 @@ reset_state() {
     rm -rf "$PROJECT_ROOT/output"
     rm -f "$PROJECT_ROOT/$OUTPUT_DIR/translated_full.md" "$final_output"
     rm -rf "$PROJECT_ROOT/$CHAPTERS_DIR"
+
+    if [[ -n "$run_log_snapshot" ]]; then
+        mkdir -p "$(dirname "$SAGATRANS_RUN_LOG")"
+        if ! cp -- "$run_log_snapshot" "$SAGATRANS_RUN_LOG"; then
+            log_err "reset 后恢复 run log 失败；快照仍保留在 $run_log_snapshot"
+            exit 1
+        fi
+        rm -f -- "$run_log_snapshot"
+    fi
 
     log_ok "历史状态已清空（input/ 已删除，下次运行会自动从 EPUB 重新切分）"
 }
@@ -1006,8 +1156,8 @@ main() {
         fi
     fi
 
-    log_info "========================================"
-    log_info "SagaTrans 一键翻译"
+    plain_info "========================================"
+    plain_info "SagaTrans 一键翻译"
     log_info "输入: $EPUB_FILE"
     log_info "输出目录: $OUTPUT_DIR"
     log_info "后端: ${SAGATRANS__LLM_BACKEND:-config.yaml}"
@@ -1021,7 +1171,7 @@ main() {
     log_info "允许不完整合并: $ALLOW_INCOMPLETE"
     log_info "样式规范化: $([[ "$NO_NORMALIZE" == "true" ]] && echo 跳过 || echo 启用)"
     log_info "全书终检修复: 启用（finalize 后、merge 前，有证据才改）"
-    log_info "========================================"
+    plain_info "========================================"
 
     cd "$PROJECT_ROOT"
 
@@ -1083,22 +1233,49 @@ main() {
                 exit 1
             fi
         fi
-        # merge 前置硬闸（双保险）: DIRTY>0 且未显式放行 → 中止
-        local dirty_count
-        dirty_count=$("$PYTHON" -c "
+        # merge 前置硬闸（双保险）: 只有全部 chunk 都是 COMPLETED 才能合并。
+        # 旧实现只查 DIRTY，导致 DIRTY=0 + PF=1 仍可能绕过这里进入 merge。
+        # 查询失败也必须 fail-closed，不能把“无法核验”当成绿灯。
+        local gate_info gate_rc non_completed gate_dist gate_samples
+        gate_rc=0
+        gate_info=$("$PYTHON" -c '
+import json
 import sqlite3
+import sys
+from collections import Counter
+
 try:
-    c = sqlite3.connect('$PROJECT_ROOT/db/workflow.db')
-    print(c.execute(\"SELECT COUNT(*) FROM chunk_tasks WHERE state='DIRTY'\").fetchone()[0])
-except Exception:
-    print(0)
-" 2>/dev/null) || dirty_count=0
-        if [[ "${dirty_count:-0}" -gt 0 ]]; then
+    conn = sqlite3.connect(sys.argv[1])
+    rows = conn.execute(
+        "SELECT chunk_id, state FROM chunk_tasks WHERE state != ? ORDER BY chunk_id",
+        ("COMPLETED",),
+    ).fetchall()
+except Exception as exc:
+    print(f"ERROR\t{type(exc).__name__}: {exc}\t")
+    raise SystemExit(3)
+
+counts = Counter(str(state or "UNKNOWN") for _, state in rows)
+dist = json.dumps(dict(sorted(counts.items())), ensure_ascii=False,
+                  separators=(",", ":"))
+samples = ",".join(str(chunk_id) for chunk_id, _ in rows[:12])
+print(f"{len(rows)}\t{dist}\t{samples}")
+' "$PROJECT_ROOT/db/workflow.db" 2>/dev/null) || gate_rc=$?
+        if [[ $gate_rc -ne 0 ]]; then
             if [[ "$ALLOW_INCOMPLETE" == "true" ]]; then
-                log_warn "merge 硬闸: DIRTY=${dirty_count}（--allow-incomplete 放行）"
+                log_warn "merge 硬闸: 任务状态无法核验（--allow-incomplete 放行，风险自担）"
             else
-                log_err "merge 硬闸: DIRTY=${dirty_count} > 0，中止合并（--allow-incomplete 可强放行）"
+                log_err "merge 硬闸: 无法核验 chunk_tasks 状态，中止合并"
                 exit 1
+            fi
+        else
+            IFS=$'\t' read -r non_completed gate_dist gate_samples <<< "$gate_info"
+            if [[ "${non_completed:-0}" -gt 0 ]]; then
+                if [[ "$ALLOW_INCOMPLETE" == "true" ]]; then
+                    log_warn "merge 硬闸: 非 COMPLETED=${non_completed} ${gate_dist} 样例=${gate_samples:-无}（--allow-incomplete 放行）"
+                else
+                    log_err "merge 硬闸: 非 COMPLETED=${non_completed} ${gate_dist} 样例=${gate_samples:-无} > 0，中止合并（--allow-incomplete 可强放行）"
+                    exit 1
+                fi
             fi
         fi
     fi
@@ -1171,7 +1348,18 @@ except Exception:
         exit 1
     fi
 
-    # 3.2 Round 121 L5: 章级注释统一（去重/孤儿改锚/顺编号；无 LLM 调用）
+    # 3.2 Round 168: 考据注确定性补全（消费 Decision DB，零 LLM 调用）
+    # Reference Agent 只登记“保留并加注”，不写实际脚注；润色又被禁止自创注。
+    # 这个 pass 在 merge 后按首次出现落注，避免整本书重译后注释静默归零。
+    log_info "运行考据注补全 (reference-notes)..."
+    if run_cmd "$PYTHON" -m src.translator_agent reference-notes --apply; then
+        log_ok "考据注补全完成（详见 output/reference_note_coverage.md）"
+    else
+        log_err "考据注补全失败"
+        exit 1
+    fi
+
+    # 3.3 Round 121 L5: 章级注释统一（去重/孤儿改锚/顺编号；无 LLM 调用）
     log_info "运行章级注释统一 (notes-normalize)..."
     if run_cmd "$PYTHON" -m src.translator_agent notes-normalize --apply; then
         log_ok "注释统一完成（详见 output/note_policy_diff.md）"
@@ -1189,7 +1377,17 @@ except Exception:
         fi
     fi
 
-    # 3.3 Round 155: 成书机械排错。只删除可证明非正文的拼接残留标题和
+    # 3.4 Round 168: 注释归并会重编号并可能合并定义，所以覆盖报告必须在
+    # notes-normalize 之后以只读方式刷新一次；同时若归并暴露漏注则中止。
+    log_info "核验考据注最终覆盖 (reference-notes --verify)..."
+    if run_cmd "$PYTHON" -m src.translator_agent reference-notes --verify; then
+        log_ok "考据注最终覆盖已核验（报告哈希已绑定 notes-normalize 后成稿）"
+    else
+        log_err "考据注最终覆盖核验失败（notes-normalize 后出现漏注或报告异常）"
+        exit 1
+    fi
+
+    # 3.5 Round 155: 成书机械排错。只删除可证明非正文的拼接残留标题和
     # 不可见字符；重复标点/括号/章节壳等问题只报告，由 gate ⑩ 硬拦截。
     log_info "运行成书机械排错 (proofread)..."
     if run_cmd "$PYTHON" -m src.translator_agent proofread --apply; then
@@ -1216,7 +1414,7 @@ except Exception:
         fi
     fi
 
-    # 3.5 T5: 成书级 lint（finals + merged 双跑）
+    # 3.6 T5: 成书级 lint（finals + merged 双跑）
     log_info "运行成书级 lint..."
     if run_cmd "$PYTHON" -m src.translator_agent lint; then
         log_ok "lint 通过（警告不阻断；结论以 output/book_lint.md 为准）"
@@ -1275,7 +1473,7 @@ except Exception:
         log_warn "gate 未通过：保留 raw/literary/critic 等中间产物，便于复跑诊断（跳过 --clean）"
     fi
 
-    log_info "========================================"
+    plain_info "========================================"
     if [[ "$gate_ok" == "true" ]]; then
         log_ok "🎉 翻译全流程完成！"
     else
@@ -1287,7 +1485,7 @@ except Exception:
     final_output=$(book_output_path true 2>/dev/null) || final_output="$PROJECT_ROOT/$OUTPUT_DIR/translated_full.md"
     log_info "最终译文: $final_output"
     log_info "Decision DB: $PROJECT_ROOT/db/decision_db.sqlite"
-    log_info "========================================"
+    plain_info "========================================"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

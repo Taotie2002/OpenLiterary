@@ -36,7 +36,7 @@ class TaskState(Enum):
     # 终态与异常态
     COMPLETED = "COMPLETED"
     FAILED = "FAILED"           # 失败，等待重试 (retries < 3)
-    PERMANENTLY_FAILED = "PERMANENTLY_FAILED"  # 终态：重试耗尽，需人工介入
+    PERMANENTLY_FAILED = "PERMANENTLY_FAILED"  # 隔离态：预算耗尽；证据变化可自动重审
 
     # 回溯专属状态
     DIRTY = "DIRTY"             # 因 Decision DB 变更被标记为已污染，需局部重跑

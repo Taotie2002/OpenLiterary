@@ -147,6 +147,16 @@ class TestRescueQueue:
         _write_final(pipeline, "ch01_chunk004", "仍为降级稿", fallback=True,
                      reason="API_FAILURE_FALLBACK_FROM_LITERARY")
 
+        task = pipeline.scheduler.get_task("ch01_chunk004")
+        append_rescue_event(pipeline._root_dir, {
+            "chunk_id": "ch01_chunk004",
+            "failure_class": "api_or_no_content",
+            "reason": "API_FAILURE_FALLBACK_FROM_LITERARY",
+            "action": "quarantine",
+            "result": "quarantined",
+            "evidence_fingerprint": pipeline._rescue_fingerprint(task),
+        })
+
         assert pipeline._auto_rescue_existing_failures() == 0
         reset = pipeline.scheduler.reset_rescue_budget(
             "ch01", chunk_ids=["ch01_chunk004"])

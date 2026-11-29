@@ -330,7 +330,7 @@ class TaskState(Enum):
     # 终态与异常态
     COMPLETED = "COMPLETED"
     FAILED = "FAILED"           # 失败，等待重试 (retries < 3)
-    PERMANENTLY_FAILED = "PERMANENTLY_FAILED"  # 终态：重试耗尽，需人工介入
+    PERMANENTLY_FAILED = "PERMANENTLY_FAILED"  # 隔离态：预算耗尽；证据变化可自动重审
 
     # 回溯专属状态
     DIRTY = "DIRTY"             # 因 Decision DB 变更被标记为已污染，需局部重跑
@@ -2991,6 +2991,79 @@ class DecisionEngine:
 
 
 
+def _shadowed_hard_alias_pairs(
+    rows: List[Tuple[str, str]],
+    source_text: Optional[str] = None,
+    include_exact_duplicates: bool = True,
+) -> Set[Tuple[str, str]]:
+    """Return (canonical, alias) pairs that are unsafe as hard constraints.
+
+    An exact alias with multiple canonical owners is unconditionally ambiguous.
+    A short alias is additionally shadowed only when the current source text
+    contains it exclusively inside a longer alias owned by another canonical
+    (``Ministry`` inside ``Ministry of Peace``).  The source condition is
+    essential: a standalone ``Paul`` must remain enforceable merely because a
+    different canonical also owns ``Paul Atreides``.
+    """
+    owners: Dict[str, Set[str]] = {}
+    forms: Dict[str, Set[str]] = {}
+    for canonical, source_names_json in rows:
+        try:
+            aliases = robust_json_loads(source_names_json, expected_type=list)
+        except Exception:
+            aliases = []
+        for alias in aliases or []:
+            if not isinstance(alias, str) or not alias:
+                continue
+            alias_norm = _alias_norm(alias)
+            canonical_norm = _alias_norm(str(canonical or ""))
+            if not alias_norm or not canonical_norm:
+                continue
+            owners.setdefault(alias_norm, set()).add(canonical_norm)
+            forms.setdefault(alias_norm, set()).add(alias.strip())
+
+    shadowed: Set[Tuple[str, str]] = set()
+    for alias_norm, alias_owners in owners.items():
+        if include_exact_duplicates and len(alias_owners) > 1:
+            for canonical in alias_owners:
+                shadowed.add((canonical, alias_norm))
+
+    if not source_text:
+        return shadowed
+
+    spans_cache: Dict[str, List[Tuple[int, int]]] = {}
+
+    def _spans(alias_norm: str) -> List[Tuple[int, int]]:
+        if alias_norm not in spans_cache:
+            found: List[Tuple[int, int]] = []
+            for form in forms.get(alias_norm) or ():
+                found.extend(entity_source_name_spans(form, source_text))
+            spans_cache[alias_norm] = found
+        return spans_cache[alias_norm]
+
+    for alias_norm, alias_owners in owners.items():
+        alias_spans = _spans(alias_norm)
+        if not alias_spans:
+            continue
+        for longer_norm, longer_owners in owners.items():
+            if longer_norm == alias_norm or len(longer_norm) <= len(alias_norm):
+                continue
+            if not re.search(
+                    r"(?<![a-z0-9])" + re.escape(alias_norm)
+                    + r"(?![a-z0-9])", longer_norm):
+                continue
+            if longer_owners - alias_owners:
+                longer_spans = _spans(longer_norm)
+                if longer_spans and all(
+                    any(cs <= start and end <= ce for cs, ce in longer_spans)
+                    for start, end in alias_spans
+                ):
+                    for canonical in alias_owners:
+                        shadowed.add((canonical, alias_norm))
+    return shadowed
+
+
+
 def query_high_confidence_entities(conn) -> List[Tuple[str, str, str, str]]:
     """返回高置信度且无待核查的实体 (canonical_name, source_names_json, variant_names_json, translation_strategy)。
 
@@ -3004,15 +3077,22 @@ def query_high_confidence_entities(conn) -> List[Tuple[str, str, str, str]]:
         f'SELECT canonical_name, source_names, variant_names, translation_strategy, {qt_col} '
         'FROM entity_registry WHERE confidence = "high" AND pending_review = 0'
     )
+    registry_rows = cursor.fetchall()
+    all_rows = conn.execute(
+        "SELECT canonical_name, source_names FROM entity_registry"
+    ).fetchall()
+    shadowed_pairs = _shadowed_hard_alias_pairs(all_rows)
     canonical_names, global_qt, entity_types, entity_sources = _variant_filter_context(conn)
     out = []
-    for canonical, src_json, var_json, strategy, qt_json in cursor.fetchall():
+    for canonical, src_json, var_json, strategy, qt_json in registry_rows:
         srcs = robust_json_loads(src_json, expected_type=list) if src_json else []
         vars_ = robust_json_loads(var_json, expected_type=list) if var_json else []
         qts = robust_json_loads(qt_json, expected_type=list) if qt_json else []
         qt_norms = {_alias_norm(x) for x in qts if isinstance(x, str)}
         hard = [sn for sn in srcs if is_proper_entity_alias(sn)
-                and _alias_norm(sn) not in qt_norms]
+                and _alias_norm(sn) not in qt_norms
+                and (_alias_norm(str(canonical or "")), _alias_norm(sn))
+                not in shadowed_pairs]
         safe_vars = filter_entity_variant_names(
             canonical, vars_, canonical_names=canonical_names,
             quarantined_names=global_qt, entity_types=entity_types,
@@ -3024,7 +3104,11 @@ def query_high_confidence_entities(conn) -> List[Tuple[str, str, str, str]]:
 
 
 
-def query_reviewable_entities(conn) -> List[Tuple[str, str]]:
+def query_reviewable_entities(
+    conn,
+    source_text: Optional[str] = None,
+    for_hard_injection: bool = False,
+) -> List[Tuple[str, str]]:
     """返回所有非待核查实体 (canonical_name, source_names_json, variant_names_json)。
 
     用途：译文核查 (Pipeline._check_entity_consistency)。
@@ -3038,15 +3122,25 @@ def query_reviewable_entities(conn) -> List[Tuple[str, str]]:
         f'SELECT canonical_name, source_names, variant_names, {qt_col} '
         'FROM entity_registry WHERE pending_review = 0'
     )
+    registry_rows = cursor.fetchall()
+    all_rows = conn.execute(
+        "SELECT canonical_name, source_names FROM entity_registry"
+    ).fetchall()
+    shadowed_pairs = _shadowed_hard_alias_pairs(
+        all_rows, source_text=source_text,
+        include_exact_duplicates=for_hard_injection,
+    )
     canonical_names, global_qt, entity_types, entity_sources = _variant_filter_context(conn)
     out = []
-    for canonical, src_json, var_json, qt_json in cursor.fetchall():
+    for canonical, src_json, var_json, qt_json in registry_rows:
         srcs = robust_json_loads(src_json, expected_type=list) if src_json else []
         vars_ = robust_json_loads(var_json, expected_type=list) if var_json else []
         qts = robust_json_loads(qt_json, expected_type=list) if qt_json else []
         qt_norms = {_alias_norm(x) for x in qts if isinstance(x, str)}
         hard = [sn for sn in srcs if is_proper_entity_alias(sn)
-                and _alias_norm(sn) not in qt_norms]
+                and _alias_norm(sn) not in qt_norms
+                and (_alias_norm(str(canonical or "")), _alias_norm(sn))
+                not in shadowed_pairs]
         safe_vars = filter_entity_variant_names(
             canonical, vars_, canonical_names=canonical_names,
             quarantined_names=global_qt, entity_types=entity_types,
@@ -6173,6 +6267,12 @@ QA_SCHEMA_VERSION = 1
 QA_JSON_BEGIN = "<!-- SAGATRANS_QA_JSON_BEGIN -->"
 QA_JSON_END = "<!-- SAGATRANS_QA_JSON_END -->"
 
+# Bump this whenever a rescue/Critic/entity rule change can make a previously
+# quarantined artifact succeed without any user-facing artifact changing.
+# The failure ledger stores the epoch with every evidence fingerprint, so an
+# exhausted chunk is automatically reopened once after an algorithm upgrade.
+RESCUE_EVIDENCE_RULES_EPOCH = 2
+
 _API_MARKERS = (
     "api_failure", "api 调用失败", "connection", "timeout", "timed out",
     "rate limit", "quota", "429", "502", "503", "504", "no_content",
@@ -6212,6 +6312,81 @@ def _as_int(value: Any, default: int) -> int:
 
 def _as_int_safe(value: Any, default: int) -> int:
     return _as_int(value, default)
+
+
+def _file_sha256(path: Path) -> str:
+    try:
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            for block in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(block)
+        return digest.hexdigest()
+    except OSError:
+        return ""
+
+
+def _entity_registry_digest(root: Path) -> str:
+    """Hash the authority-bearing entity registry snapshot.
+
+    A stale Critic rejection caused by a polluted alias can become invalid when
+    name-authority repair changes registry ownership even though the final/raw/
+    literary bytes are unchanged.  Fingerprinting the registry makes that
+    evidence change visible without coupling the rescue module to the workflow
+    database.
+    """
+    db_path = Path(root) / "db" / "decision_db.sqlite"
+    if not db_path.exists():
+        return ""
+    conn = None
+    try:
+        uri = db_path.resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True)
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='entity_registry'"
+        ).fetchone()
+        if not exists:
+            return ""
+        rows = conn.execute(
+            "SELECT canonical_name, source_names, variant_names, "
+            "quarantined_names, pending_review "
+            "FROM entity_registry ORDER BY canonical_name, source_names"
+        ).fetchall()
+        payload = json.dumps(rows, ensure_ascii=False, separators=(",", ":"))
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    except (OSError, sqlite3.Error):
+        return ""
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def rescue_evidence_fingerprint(
+    root: Path,
+    out_dir: Path,
+    chunk_id: str,
+    source_sha256: str = "",
+) -> str:
+    """Return the evidence snapshot that authorized a rescue decision.
+
+    The digest deliberately covers both inputs and adjudication evidence:
+    source bytes, raw/literary/final drafts, the Critic report, registry
+    authority rows, and the rescue rule epoch.  A changed digest therefore
+    means retrying is not necessarily another identical attempt.
+    """
+    out_dir = Path(out_dir)
+    artifacts: Dict[str, str] = {}
+    for suffix in ("raw", "literary", "final", "critic_report"):
+        artifacts[suffix] = _file_sha256(out_dir / f"{chunk_id}_{suffix}.json")
+    payload = {
+        "schema_version": 1,
+        "rules_epoch": RESCUE_EVIDENCE_RULES_EPOCH,
+        "source_sha256": str(source_sha256 or ""),
+        "artifacts": artifacts,
+        "entity_registry_sha256": _entity_registry_digest(Path(root)),
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True,
+                     separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 def classify_failure(reason: str, stage: str = "") -> str:
@@ -10385,6 +10560,19 @@ class TranslationPipeline:
         budget = _as_int_safe(rescue_config().get("chapter_budget_seconds"), 1800)
         return budget > 0 and (time.monotonic() - float(started)) >= budget
 
+    def _rescue_fingerprint(self, task: Dict[str, Any]) -> str:
+        """Current evidence snapshot for one chunk (never calls an LLM)."""
+        chunk_id = str(task.get("chunk_id") or "")
+        source_sha = str(task.get("source_sha256") or "")
+        if not source_sha:
+            source_sha = hashlib.sha256(
+                str(task.get("text_content") or "").encode("utf-8")
+            ).hexdigest()
+        return rescue_evidence_fingerprint(
+            self._rescue_project_root(), Path(self.output_dir), chunk_id,
+            source_sha256=source_sha,
+        )
+
     def _record_rescue(self, chunk_id: str, task: Dict[str, Any], reason: str,
                        failure_class: str, action: str, result: str,
                        resume_stage: Optional[str] = None,
@@ -10409,7 +10597,70 @@ class TranslationPipeline:
             "resume_stage": resume_stage,
             "result": result,
             "attempt": attempt,
+            "evidence_fingerprint": self._rescue_fingerprint(task),
         })
+
+    def _maybe_rearm_exhausted_failure(
+        self,
+        task: Dict[str, Any],
+        reason: str,
+        failure_class: str,
+        cfg: Dict[str, Any],
+        latest_event: Dict[str, Any],
+        prior_rearms: int,
+    ) -> bool:
+        """Reopen an exhausted PF at most once per changed evidence snapshot.
+
+        Rescue budgets prevent identical retries.  They must not turn a stale
+        rejection into a permanent sentence after the alias authority, Critic
+        input, intermediate draft, or validation rules have changed.  This gate
+        spends a fresh, bounded rescue cycle only when those inputs differ.
+        """
+        max_rearms = _as_int_safe(cfg.get("max_evidence_rearms"), 2)
+        if max_rearms <= 0 or prior_rearms >= max_rearms:
+            return False
+        chunk_id = str(task.get("chunk_id") or "")
+        current = self._rescue_fingerprint(task)
+        previous = str(
+            latest_event.get("evidence_fingerprint")
+            or latest_event.get("fingerprint")
+            or ""
+        )
+        if previous and previous == current:
+            return False
+
+        reset_ids = self.scheduler.reset_rescue_budget(
+            str(task.get("chapter_id") or self.chapter_id),
+            chunk_ids=[chunk_id],
+        )
+        if reset_ids != [chunk_id]:
+            return False
+        refreshed = self.scheduler.get_task(chunk_id)
+        if not isinstance(refreshed, dict):
+            return False
+        stage = recommended_resume_stage(
+            refreshed, failure_class, Path(self.output_dir), 0)
+        if not self._schedule_rescue(
+                refreshed, reason, failure_class, "targeted", stage):
+            return False
+        append_rescue_event(self._rescue_project_root(), {
+            "chunk_id": chunk_id,
+            "chapter": str(refreshed.get("chapter_id") or self.chapter_id),
+            "stage": str(refreshed.get("state") or ""),
+            "failure_class": failure_class,
+            "reason": "evidence changed after quarantine; bounded rescue rearmed",
+            "action": "evidence_rearm",
+            "resume_stage": stage,
+            "result": "queued",
+            "evidence_fingerprint": current,
+            "previous_fingerprint": previous,
+            "rearm_index": prior_rearms + 1,
+        })
+        print(
+            f"♻️ [Rescue] {chunk_id} 证据已变化 → 自动重开一轮 "
+            f"(rearm {prior_rearms + 1}/{max_rearms}, stage={stage})"
+        )
+        return True
 
     def _schedule_rescue(self, task: Dict[str, Any], reason: str,
                          failure_class: str, action: str,
@@ -10532,6 +10783,13 @@ class TranslationPipeline:
         fallback_by_chunk = {
             str(x.get("chunk_id")): x for x in (status.get("fallbacks") or [])
         }
+        latest_by_chunk = latest_events_by_chunk(self._rescue_project_root())
+        rearm_history: Dict[str, int] = {}
+        for event in read_rescue_events(self._rescue_project_root()):
+            cid = str(event.get("chunk_id") or "")
+            if (cid and str(event.get("action") or "") == "evidence_rearm"
+                    and str(event.get("result") or "") == "queued"):
+                rearm_history[cid] = rearm_history.get(cid, 0) + 1
         for task in tasks:
             cid = str(task.get("chunk_id") or "")
             is_pf = task.get("state") == TaskState.PERMANENTLY_FAILED.value
@@ -10540,15 +10798,20 @@ class TranslationPipeline:
                 continue
             attempts = _as_int_safe(task.get("rescue_attempts"), 0)
             pf_requeues = _as_int_safe(task.get("pf_requeues"), 0)
-            if attempts >= _as_int_safe(cfg.get("max_targeted_attempts"), 2) \
-                    and pf_requeues >= _as_int_safe(cfg.get("max_full_requeues"), 1):
-                continue
             reason = str(task.get("last_error") or "")
             if fallback_item and fallback_item.get("reason"):
                 reason = str(fallback_item["reason"])
             if not reason:
                 reason = str(self._rescue_evidence(cid).get("final_reason") or "legacy PF")
             cls = classify_failure(reason)
+            if attempts >= _as_int_safe(cfg.get("max_targeted_attempts"), 2) \
+                    and pf_requeues >= _as_int_safe(cfg.get("max_full_requeues"), 1):
+                if self._maybe_rearm_exhausted_failure(
+                        task, reason, cls, cfg,
+                        latest_by_chunk.get(cid) or {},
+                        rearm_history.get(cid, 0)):
+                    queued += 1
+                continue
             if attempts < _as_int_safe(cfg.get("max_targeted_attempts"), 2):
                 if self._schedule_rescue(task, reason, cls, "targeted"):
                     queued += 1
@@ -11631,7 +11894,8 @@ class TranslationPipeline:
             return []
 
         # P3-1: 改用公共 helper（语义：所有非待核查实体，不过滤 confidence）
-        entities = query_reviewable_entities(self.decision_engine.conn)
+        entities = query_reviewable_entities(
+            self.decision_engine.conn, source_text=source_text)
 
         if not entities:
             return []
@@ -11798,7 +12062,9 @@ class TranslationPipeline:
 
         try:
             from src.core.decision_engine import query_reviewable_entities
-            rows = query_reviewable_entities(self.decision_engine.conn)
+            rows = query_reviewable_entities(
+                self.decision_engine.conn, source_text=source_text,
+                for_hard_injection=True)
         except Exception:
             return {}
         out: Dict[str, str] = {}
@@ -11852,7 +12118,9 @@ class TranslationPipeline:
 
         try:
             from src.core.decision_engine import query_reviewable_entities
-            rows = query_reviewable_entities(self.decision_engine.conn)
+            rows = query_reviewable_entities(
+                self.decision_engine.conn, source_text=source_text,
+                for_hard_injection=True)
         except Exception:
             return {}
         out: Dict[str, List[str]] = {}
@@ -13674,8 +13942,8 @@ def main():
     import argparse
     parser = argparse.ArgumentParser(description="SagaTrans — AI 文学语义编译系统")
     parser.add_argument("command", nargs="?", default="pipeline",
-                        choices=["pipeline", "init", "golden", "golden-gate", "memory", "debug", "split", "consistency", "consolidate", "finalize", "lint", "gate", "style-profile", "story-graph", "story-graph-query", "setup-payoff-audit", "drift-audit", "notes-normalize", "proofread", "book-repair", "book-link-audit", "pending-reconcile", "name-only-fastpath", "completed-name-repair", "confirmed-term-drift-repair", "name-authority-audit", "name-authority-align", "decision-authority-align", "decision-target-authority-repair", "locked-target-authority-repair", "term-form-audit", "locked-target-authority-audit", "term-form-contract", "query-gold-set", "reference-repair", "requeue", "rescue", "qa-report", "recalibrate-critic", "usage-report", "usage-reconcile"],
-                        help="执行命令: pipeline (默认), init, golden, golden-gate, memory, debug, split, consistency, consolidate, finalize, lint, gate, style-profile, story-graph, story-graph-query, setup-payoff-audit, drift-audit, notes-normalize, proofread, book-repair, book-link-audit, pending-reconcile, name-only-fastpath, completed-name-repair, confirmed-term-drift-repair, name-authority-audit, name-authority-align, decision-authority-align, decision-target-authority-repair, locked-target-authority-repair, term-form-audit, locked-target-authority-audit, term-form-contract, query-gold-set, reference-repair, requeue, rescue, qa-report, recalibrate-critic, usage-report, usage-reconcile")
+                        choices=["pipeline", "init", "golden", "golden-gate", "memory", "debug", "split", "consistency", "consolidate", "finalize", "lint", "gate", "style-profile", "story-graph", "story-graph-query", "setup-payoff-audit", "drift-audit", "notes-normalize", "reference-notes", "proofread", "book-repair", "book-link-audit", "pending-reconcile", "name-only-fastpath", "completed-name-repair", "confirmed-term-drift-repair", "name-authority-audit", "name-authority-align", "decision-authority-align", "decision-target-authority-repair", "locked-target-authority-repair", "term-form-audit", "locked-target-authority-audit", "term-form-contract", "query-gold-set", "reference-repair", "requeue", "rescue", "qa-report", "recalibrate-critic", "usage-report", "usage-reconcile"],
+                        help="执行命令: pipeline (默认), init, golden, golden-gate, memory, debug, split, consistency, consolidate, finalize, lint, gate, style-profile, story-graph, story-graph-query, setup-payoff-audit, drift-audit, notes-normalize, reference-notes, proofread, book-repair, book-link-audit, pending-reconcile, name-only-fastpath, completed-name-repair, confirmed-term-drift-repair, name-authority-audit, name-authority-align, decision-authority-align, decision-target-authority-repair, locked-target-authority-repair, term-form-audit, locked-target-authority-audit, term-form-contract, query-gold-set, reference-repair, requeue, rescue, qa-report, recalibrate-critic, usage-report, usage-reconcile")
     parser.add_argument("--chapter", default="ch01", help="章节 ID (默认: ch01)")
     parser.add_argument("--chapters", default=None,
                         help="style-profile 命令：抽样章节，逗号分隔（默认均匀抽 5 章）")
@@ -13753,13 +14021,13 @@ def main():
     parser.add_argument("--min-chapter-size", type=int, default=1000,
                         help="split 命令：短于此字数的章节会被合并到下一章（默认 1000）")
     parser.add_argument("--apply", action="store_true",
-                        help="consistency / notes-normalize / proofread / book-repair / reference-repair：执行自动修正；book-repair 只做有 source/raw/literary 证据的确定性修复")
+                        help="consistency / notes-normalize / proofread / book-repair / reference-notes / reference-repair：执行自动修正；book-repair 只做有 source/raw/literary 证据的确定性修复")
     parser.add_argument("--safe-only", action="store_true",
                         help="pending-reconcile --apply：只消费 satisfied / 已 DIRTY 的 covered，outstanding 一律保留且不触发 DIRTY")
     parser.add_argument("--locked-target-only", action="store_true",
                         help="pending-reconcile --apply：只把 locked_decision_target_missing 行转 DIRTY，其余行全部保留")
     parser.add_argument("--verify", action="store_true",
-                        help="book-repair：只复核当前 final 与修复 manifest，不写正文")
+                        help="book-repair：复核 final 与修复 manifest；reference-notes：notes-normalize 后只刷新并核验覆盖报告，不写正文")
     parser.add_argument("--window", type=int, default=None,
                         help="drift-audit 命令：滑动窗口大小（默认 config.pipeline.drift_audit.window=5）")
     parser.add_argument("--jev", action="store_true",
@@ -15080,6 +15348,34 @@ def main():
             print(f"notes-normalize: files={_nn_stats.get('files', 0)} "
                   f"changed={_nn_stats.get('changed', 0)} → {_nn_res.get('report', '')}")
             sys.exit(0)
+        elif args.command == "reference-notes":
+            try:
+                from src.reference_notes import materialize_reference_notes_outputs
+            except ImportError:
+                # Integrated snapshot: the function is defined in the same
+                # module namespace, but the generated src.* shim may be a
+                # placeholder without attrs.
+                materialize_reference_notes_outputs = globals().get(
+                    "materialize_reference_notes_outputs")
+                if materialize_reference_notes_outputs is None:
+                    raise
+            _rn_root = Path(__file__).resolve().parent.parent
+            _rn_res = materialize_reference_notes_outputs(
+                project_root=_rn_root,
+                output_dir=_rn_root / "output",
+                apply=bool(args.apply),
+                verify_only=bool(args.verify),
+                json_out=(Path(args.json_out).expanduser()
+                          if args.json_out else None),
+            )
+            print(f"reference-notes: status={_rn_res.get('status', '')} "
+                  f"inserted={_rn_res.get('inserted', 0)} "
+                  f"existing={_rn_res.get('existing', 0)} "
+                  f"not_found={_rn_res.get('not_found', 0)}")
+            if _rn_res.get("report_md"):
+                print(f"  报告: {_rn_res.get('report_md')}")
+            sys.exit(0 if _rn_res.get("status") not in {
+                "merged_missing", "decision_db_missing", "coverage_incomplete"} else 1)
         elif args.command == "proofread":
             from src.proofread import proofread_book
             _pr_res = proofread_book(
@@ -15194,6 +15490,9 @@ def main():
 
 # Section 11 — 输入格式适配器 (EpubSplitter / TextSplitter / MdSplitter)
 # ────────────────────────────────────────────────────────────────────
+
+CHAPTER_STRUCTURE_FILENAME = "chapter_structure.json"
+
 
 _SCORE_KEY_NORMALIZATION = {
     "voice_consistence": "voice_consistency",
@@ -15343,7 +15642,9 @@ def _strip_epub_front_matter(text: str) -> str:
 def _epub_split_large_doc_by_toc(html_content: str, toc_entries: list, chapter_idx_start: int,
                                  sources_out: Optional[dict] = None,
                                  verse_out: Optional[dict] = None,
-                                 lead_out: Optional[list] = None) -> list:
+                                 lead_out: Optional[list] = None,
+                                 anchor_paths: Optional[dict] = None,
+                                 structure_out: Optional[dict] = None) -> list:
     """
     将单个超大 HTML 文档按 TOC 锚点切分。
     返回 [(chapter_id, markdown), ...]
@@ -15423,6 +15724,8 @@ def _epub_split_large_doc_by_toc(html_content: str, toc_entries: list, chapter_i
             sources_out[ch_id] = [chunk_html]
         if verse_out is not None:
             verse_out[ch_id] = verse_blocks
+        if structure_out is not None:
+            structure_out[ch_id] = list((anchor_paths or {}).get(anchor_id) or [])
         chapters.append((ch_id, f"# {_normalize_chapter_title(title)}\n\n{text}"))
 
     return chapters
@@ -15431,7 +15734,8 @@ def _epub_split_large_doc_by_toc(html_content: str, toc_entries: list, chapter_i
 
 def _epub_extract_chapters(book, sources_out: Optional[dict] = None,
                            skipped_out: Optional[list] = None,
-                           verse_out: Optional[dict] = None) -> list:
+                           verse_out: Optional[dict] = None,
+                           structure_out: Optional[dict] = None) -> list:
     """从 EPUB 提取章节，返回 [(chapter_id, markdown), ...]
 
     sources_out / skipped_out：可选输出（T1 审计用）——每章对应的源
@@ -15440,6 +15744,7 @@ def _epub_extract_chapters(book, sources_out: Optional[dict] = None,
     """
     chapters = []
     chapter_idx = 0
+    anchor_paths, href_paths = _epub_toc_path_index(book)
 
     toc_entries = []
     try:
@@ -15483,6 +15788,9 @@ def _epub_extract_chapters(book, sources_out: Optional[dict] = None,
                 sources_out[ch_id] = [html_content]
             if verse_out is not None:
                 verse_out[ch_id] = verse_blocks
+            if structure_out is not None:
+                name = str(item.get_name() or "").replace("\\", "/").rsplit("/", 1)[-1]
+                structure_out[ch_id] = list(href_paths.get(name) or [])
             chapters.append((ch_id, f"# {_normalize_chapter_title(title)}\n\n{text}"))
             continue
 
@@ -15490,7 +15798,9 @@ def _epub_extract_chapters(book, sources_out: Optional[dict] = None,
         sub_chapters = _epub_split_large_doc_by_toc(html_content, toc_entries, chapter_idx,
                                                     sources_out=sources_out,
                                                     verse_out=verse_out,
-                                                    lead_out=lead_box)
+                                                    lead_out=lead_box,
+                                                    anchor_paths=anchor_paths,
+                                                    structure_out=structure_out)
         if sub_chapters:
             if lead_box and chapters:
                 lead = lead_box[0]
@@ -15515,6 +15825,9 @@ def _epub_extract_chapters(book, sources_out: Optional[dict] = None,
                 sources_out[ch_id] = [html_content]
             if verse_out is not None:
                 verse_out[ch_id] = verse_blocks
+            if structure_out is not None:
+                name = str(item.get_name() or "").replace("\\", "/").rsplit("/", 1)[-1]
+                structure_out[ch_id] = list(href_paths.get(name) or [])
             chapters.append((ch_id, f"# {_normalize_chapter_title(title)}\n\n{text}"))
 
     return chapters
@@ -15554,6 +15867,8 @@ class EpubSplitter:
         self._chapter_sources: dict = {}
         self._skipped_docs: list = []
         self._chapter_verse: dict = {}
+        self._chapter_toc_paths: dict = {}
+        self.chapter_structure: dict = {}
         self.verse_manifest: dict = {}
         self.audit_result: dict = {}
         self._excluded_ids: set = set()
@@ -15578,15 +15893,18 @@ class EpubSplitter:
             self.load()
         self.chapters = _epub_extract_chapters(
             self.book, sources_out=self._chapter_sources, skipped_out=self._skipped_docs,
-            verse_out=self._chapter_verse)
+            verse_out=self._chapter_verse,
+            structure_out=self._chapter_toc_paths)
         self._apply_input_prep()
         if not self.chapters:
             _splitter_log_warn("未提取到任何章节内容")
         else:
             _splitter_log_ok(f"共提取 {len(self.chapters)} 章")
-            self._validate_split()
             _kept = [(cid, md) for cid, md in self.chapters
                      if cid not in self._excluded_ids]
+            self.chapter_structure = _build_chapter_structure_manifest(
+                _kept, self._chapter_toc_paths, source_path=str(self.epub_path))
+            self._validate_split()
             self.verse_manifest = _build_verse_manifest(_kept, self._chapter_verse)
             n_verse = sum(len(v or []) for v in (self.verse_manifest.get('chapters') or {}).values())
             if n_verse:
@@ -15640,6 +15958,7 @@ class EpubSplitter:
             self.audit_result = run_conversion_audit(
                 self._chapter_sources, self.chapters, self._skipped_docs,
                 self.output_dir / "_conversion_audit.md",
+                chapter_structure=self.chapter_structure,
             )
             if self.audit_result["ok"]:
                 _splitter_log_ok(
@@ -15730,6 +16049,18 @@ class EpubSplitter:
             encoding='utf-8'
         )
         _splitter_log_info(f"汇总: {summary}")
+
+        structure_file = self.output_dir / CHAPTER_STRUCTURE_FILENAME
+        structure_payload = self.chapter_structure or _build_chapter_structure_manifest(
+            [(ch_id, Path(path).read_text(encoding="utf-8")) for ch_id, path in pairs],
+            self._chapter_toc_paths,
+            source_path=str(self.epub_path),
+        )
+        structure_file.write_text(
+            json.dumps(structure_payload, ensure_ascii=False, indent=2) + "\n",
+            encoding='utf-8')
+        _splitter_log_info(
+            f"章节结构: {structure_file}（{len(structure_payload.get('parts') or [])} 个分部）")
 
         if self.verse_manifest:
             manifest_file = self.output_dir / "verse_manifest.json"
@@ -17834,6 +18165,78 @@ def filter_entity_variant_names(canonical: str, variants, canonical_names=(),
     return out
 
 
+def _shadowed_hard_alias_pairs(
+    rows: List[Tuple[str, str]],
+    source_text: Optional[str] = None,
+    include_exact_duplicates: bool = True,
+) -> Set[Tuple[str, str]]:
+    """Return (canonical, alias) pairs that are unsafe as hard constraints.
+
+    An exact alias with multiple canonical owners is unconditionally ambiguous.
+    A short alias is additionally shadowed only when the current source text
+    contains it exclusively inside a longer alias owned by another canonical
+    (``Ministry`` inside ``Ministry of Peace``).  The source condition is
+    essential: a standalone ``Paul`` must remain enforceable merely because a
+    different canonical also owns ``Paul Atreides``.
+    """
+    owners: Dict[str, Set[str]] = {}
+    forms: Dict[str, Set[str]] = {}
+    for canonical, source_names_json in rows:
+        try:
+            aliases = robust_json_loads(source_names_json, expected_type=list)
+        except Exception:
+            aliases = []
+        for alias in aliases or []:
+            if not isinstance(alias, str) or not alias:
+                continue
+            alias_norm = _alias_norm(alias)
+            canonical_norm = _alias_norm(str(canonical or ""))
+            if not alias_norm or not canonical_norm:
+                continue
+            owners.setdefault(alias_norm, set()).add(canonical_norm)
+            forms.setdefault(alias_norm, set()).add(alias.strip())
+
+    shadowed: Set[Tuple[str, str]] = set()
+    for alias_norm, alias_owners in owners.items():
+        if include_exact_duplicates and len(alias_owners) > 1:
+            for canonical in alias_owners:
+                shadowed.add((canonical, alias_norm))
+
+    if not source_text:
+        return shadowed
+
+    spans_cache: Dict[str, List[Tuple[int, int]]] = {}
+
+    def _spans(alias_norm: str) -> List[Tuple[int, int]]:
+        if alias_norm not in spans_cache:
+            found: List[Tuple[int, int]] = []
+            for form in forms.get(alias_norm) or ():
+                found.extend(entity_source_name_spans(form, source_text))
+            spans_cache[alias_norm] = found
+        return spans_cache[alias_norm]
+
+    for alias_norm, alias_owners in owners.items():
+        alias_spans = _spans(alias_norm)
+        if not alias_spans:
+            continue
+        for longer_norm, longer_owners in owners.items():
+            if longer_norm == alias_norm or len(longer_norm) <= len(alias_norm):
+                continue
+            if not re.search(
+                    r"(?<![a-z0-9])" + re.escape(alias_norm)
+                    + r"(?![a-z0-9])", longer_norm):
+                continue
+            if longer_owners - alias_owners:
+                longer_spans = _spans(longer_norm)
+                if longer_spans and all(
+                    any(cs <= start and end <= ce for cs, ce in longer_spans)
+                    for start, end in alias_spans
+                ):
+                    for canonical in alias_owners:
+                        shadowed.add((canonical, alias_norm))
+    return shadowed
+
+
 def _variant_filter_context(conn):
     """Round 144: 查询层过滤 variant_names 所需的 canonical/quarantine 快照。"""
     cols = {r[1] for r in conn.execute("PRAGMA table_info(entity_registry)")}
@@ -19407,7 +19810,7 @@ def consolidate_dirty_chapters(
           "converged": bool,     # 最终 DIRTY=0
           "rounds": int,         # 实际执行轮数（无 DIRTY 时为 0）
           "rerun": [...],        # 重跑过的 chunk（按发生顺序）
-          "remaining": {...},    # 未收敛残留 {chapter: [chunk_id]}
+          "remaining": {...},    # 未收敛残留（含 PF）{chapter: [chunk_id]}
           "diff_path": str|None,
         }
     """
@@ -19436,7 +19839,9 @@ def consolidate_dirty_chapters(
         "name_authority_align": None,
     }
     if not db_file.exists():
-        print(f"⚠️ [Consolidate] workflow.db 不存在（{db_file}），跳过收敛检查")
+        print(f"❌ [Consolidate] workflow.db 不存在（{db_file}），无法证明收敛")
+        result["converged"] = False
+        result["errors"] = [f"workflow_db_missing:{db_file}"]
         return result
 
     if pipeline_factory is None:
@@ -19655,17 +20060,17 @@ def consolidate_dirty_chapters(
             f"counts={name_only_result.get('counts') or {}}")
 
     def _work_rows():
-        # Round 158: an interrupted run can leave chunks in an active stage
-        # (TRANSLATING_RAW / REWRITING_LITERARY / ...), not only DIRTY.  The
-        # old DIRTY-only scan declared "converged" while those chunks were
-        # still unfinished and then merged stale/missing finals.  Consolidate
-        # must own every resumable state; PERMANENTLY_FAILED stays isolated
-        # for the explicit rescue channel.
+        # Round 158/169: every non-COMPLETED row is a delivery blocker.  An
+        # interrupted run can leave an active stage, and an exhausted PF can
+        # remain after alias/registry repair changed the evidence.  Running the
+        # chapter pipeline gives PF a chance to pass the fingerprint-guarded
+        # automatic rearm; if it still cannot be recovered, consolidate must
+        # report non-convergence instead of declaring a green DIRTY-only book.
         cursor = scheduler.conn.execute(
             "SELECT chapter_id, chunk_id FROM chunk_tasks "
-            "WHERE state NOT IN (?, ?) "
+            "WHERE state != ? "
             "ORDER BY chapter_id ASC, chunk_id ASC",
-            (TaskState.COMPLETED.value, TaskState.PERMANENTLY_FAILED.value),
+            (TaskState.COMPLETED.value,),
         )
         return [tuple(row) for row in cursor.fetchall()]
 
@@ -19680,90 +20085,145 @@ def consolidate_dirty_chapters(
         return data.get("text", "") if isinstance(data, dict) else str(data)
 
     diff_records = []
-    while result["rounds"] < rounds_cap:
-        rows = _work_rows()
-        if not rows:
-            break
-        result["rounds"] += 1
-        round_no = result["rounds"]
-        by_chapter = {}
-        for chapter_id, chunk_id in rows:
-            by_chapter.setdefault(chapter_id, []).append(chunk_id)
-        print(f"🔁 [Consolidate] 第 {round_no}/{rounds_cap} 轮: "
-              f"{len(rows)} 个待续跑 chunk, {len(by_chapter)} 章待收敛")
-        for chapter_id in sorted(by_chapter):
-            chunk_ids = by_chapter[chapter_id]
-            pre_texts = {cid: _read_final_text(chapter_id, cid) for cid in chunk_ids}
-            try:
-                ok = bool(pipeline_factory(chapter_id).run())
-            except Exception as exc:
-                ok = False
-                print(f"  ⚠️ [Consolidate] 章节 {chapter_id} 重跑异常: {exc}")
-            if not ok:
-                print(f"  ⚠️ [Consolidate] 章节 {chapter_id} 重跑未完全通过（fallback 已兜底的可能）")
-            for cid in chunk_ids:
-                diff_records.append({
-                    "round": round_no,
-                    "chapter": chapter_id,
-                    "chunk": cid,
-                    "old": pre_texts.get(cid),
-                    "new": _read_final_text(chapter_id, cid),
-                })
-                result["rerun"].append(cid)
+    pending_final = None
+    article_alias_after = None
+    post_pass_done = False
+    post_pass_no = 0
 
-    # The first alias pass can be blocked by exactly one still-wrong COMPLETED
-    # final.  Pending reconciliation turns that row into DIRTY and the rerun
-    # above repairs it; retry the no-prose shadow merge before the final
-    # outbox scan so the shadow Decision cannot survive into delivery.
-    if run_article_alias_repair and decision_file.exists():
-        if article_alias_applier is None:
-            from src.decision_authority_align import (
-                apply_article_shadow_alias_repairs,
-            )
-            article_alias_applier = lambda: apply_article_shadow_alias_repairs(
-                root, apply=True)
-        try:
-            article_alias_after = article_alias_applier()
-        except Exception as exc:  # noqa: BLE001
-            article_alias_after = {
-                "ok": False, "errors": [f"{type(exc).__name__}: {exc}"],
-                "counts": {},
-            }
-        result["article_alias_repair_after_rerun"] = article_alias_after
-        print(
-            "🧷 [Consolidate] article-alias repair(after_rerun): "
-            f"ok={article_alias_after.get('ok')} "
-            f"counts={article_alias_after.get('counts') or {}}")
+    def _run_post_rerun_checks(round_no):
+        """Reconcile derived state and reconcile pending rows after a rerun.
+
+        Pending reconciliation is allowed to transition a COMPLETED chunk back
+        to DIRTY (for example when a completed final still misses a Decision
+        target).  It therefore cannot be treated as a read-only epilogue: the
+        caller must rescan the DB afterwards and spend another rerun round when
+        the reconcile produced work.
+        """
+        nonlocal pending_final, article_alias_after, post_pass_no
+        nonlocal article_alias_applier, pending_applier
+        post_pass_no += 1
+        if run_article_alias_repair and decision_file.exists():
+            if article_alias_applier is None:
+                from src.decision_authority_align import (
+                    apply_article_shadow_alias_repairs,
+                )
+                article_alias_applier = lambda: apply_article_shadow_alias_repairs(
+                    root, apply=True)
+            try:
+                article_alias_after = article_alias_applier()
+            except Exception as exc:  # noqa: BLE001
+                article_alias_after = {
+                    "ok": False, "errors": [f"{type(exc).__name__}: {exc}"],
+                    "counts": {},
+                }
+            result["article_alias_repair_after_rerun"] = article_alias_after
+            print(
+                "🧷 [Consolidate] article-alias repair(after_rerun): "
+                f"ok={article_alias_after.get('ok')} "
+                f"counts={article_alias_after.get('counts') or {}}")
+
+        if run_pending_reconcile and decision_file.exists():
+            if pending_applier is None:
+                from src.pending_backtrack_reconcile import (
+                    apply_pending_backtrack_reconcile,
+                )
+                pending_applier = lambda: apply_pending_backtrack_reconcile(
+                    root, workflow_db=db_file, output_dir=out_root,
+                    scheduler=scheduler, apply=True)
+            try:
+                pending_final = pending_applier()
+            except Exception as exc:  # noqa: BLE001
+                pending_final = {
+                    "ok": False, "errors": [f"{type(exc).__name__}: {exc}"],
+                    "after_counts": {}, "actions": [],
+                }
+            stage = ("after_rerun" if post_pass_no == 1
+                     else f"after_rerun_round_{round_no or post_pass_no}")
+            pending_final["stage"] = stage
+            result["pending_reconcile"].append(pending_final)
+            print(
+                f"🧾 [Consolidate] pending reconcile({stage}): "
+                f"ok={pending_final.get('ok')} "
+                f"after={pending_final.get('after_counts') or {}}")
+
+    while True:
+        rows = _work_rows()
+        reran = False
+        if rows:
+            if result["rounds"] >= rounds_cap:
+                break
+            result["rounds"] += 1
+            round_no = result["rounds"]
+            reran = True
+            by_chapter = {}
+            for chapter_id, chunk_id in rows:
+                by_chapter.setdefault(chapter_id, []).append(chunk_id)
+            print(f"🔁 [Consolidate] 第 {round_no}/{rounds_cap} 轮: "
+                  f"{len(rows)} 个待续跑 chunk, {len(by_chapter)} 章待收敛")
+            for chapter_id in sorted(by_chapter):
+                chunk_ids = by_chapter[chapter_id]
+                pre_texts = {
+                    cid: _read_final_text(chapter_id, cid) for cid in chunk_ids}
+                try:
+                    ok = bool(pipeline_factory(chapter_id).run())
+                except Exception as exc:
+                    ok = False
+                    print(f"  ⚠️ [Consolidate] 章节 {chapter_id} 重跑异常: {exc}")
+                if not ok:
+                    print(f"  ⚠️ [Consolidate] 章节 {chapter_id} 重跑未完全通过（fallback 已兜底的可能）")
+                for cid in chunk_ids:
+                    diff_records.append({
+                        "round": round_no,
+                        "chapter": chapter_id,
+                        "chunk": cid,
+                        "old": pre_texts.get(cid),
+                        "new": _read_final_text(chapter_id, cid),
+                    })
+                    result["rerun"].append(cid)
+
+        # Always run one post-pass when there was no rerun at all, preserving
+        # the historical "final outbox reconcile" even for a zero-DIRTY book.
+        if reran or not post_pass_done:
+            _run_post_rerun_checks(result["rounds"])
+            post_pass_done = True
+        else:
+            break
+
+        # The post-pass may have created DIRTY rows.  Only this fresh scan may
+        # authorize convergence or stop due to the round cap.
+        if not _work_rows():
+            break
+        if result["rounds"] >= rounds_cap:
+            break
 
     remaining_rows = _work_rows()
-    pending_final = None
-    if run_pending_reconcile and decision_file.exists():
-        if pending_applier is None:
-            from src.pending_backtrack_reconcile import (
-                apply_pending_backtrack_reconcile,
-            )
-            pending_applier = lambda: apply_pending_backtrack_reconcile(
-                root, workflow_db=db_file, output_dir=out_root,
-                scheduler=scheduler, apply=True)
-        try:
-            pending_final = pending_applier()
-        except Exception as exc:  # noqa: BLE001
-            pending_final = {
-                "ok": False, "errors": [f"{type(exc).__name__}: {exc}"],
-                "after_counts": {}, "actions": [],
-            }
-        pending_final["stage"] = "after_rerun"
-        result["pending_reconcile"].append(pending_final)
-        print(
-            "🧾 [Consolidate] pending reconcile(after_rerun): "
-            f"ok={pending_final.get('ok')} "
-            f"after={pending_final.get('after_counts') or {}}")
     pending_ok = True if pending_final is None else bool(pending_final.get("ok"))
-    article_alias_ok = not bool(
-        (result.get("article_alias_repair_after_rerun") or {}).get(
-            "blocked_candidates") or [])
+
+    # Round 169: convergence is a whole-pipeline claim, not a task-row-only
+    # claim.  A repair step that failed or requires manual review must not be
+    # silently omitted from the predicate merely because it did not leave a
+    # DIRTY row behind.  The final article-alias audit supersedes the initial
+    # one after reruns; every other enabled deterministic repair has one result.
+    latest_article_alias = (
+        result.get("article_alias_repair_after_rerun")
+        if result.get("article_alias_repair_after_rerun") is not None
+        else result.get("article_alias_repair")
+    )
+    repair_steps = {
+        "article_alias_repair": latest_article_alias,
+        "name_authority_align": result.get("name_authority_align"),
+        "confirmed_term_drift_repair": result.get("confirmed_term_drift_repair"),
+        "completed_name_repair": result.get("completed_name_repair"),
+        "term_form_contracts": result.get("term_form_contracts"),
+        "name_only_fastpath": result.get("name_only_fastpath"),
+    }
+    blocking_steps = []
+    for name, payload in repair_steps.items():
+        if isinstance(payload, dict) and payload.get("ok") is False:
+            blocking_steps.append(name)
+    result["blocking_steps"] = blocking_steps
     result["converged"] = (
-        len(remaining_rows) == 0 and pending_ok and article_alias_ok)
+        len(remaining_rows) == 0 and pending_ok and not blocking_steps)
     for chapter_id, chunk_id in remaining_rows:
         result["remaining"].setdefault(chapter_id, []).append(chunk_id)
 
@@ -19781,6 +20241,12 @@ def consolidate_dirty_chapters(
         lines.append("")
         for chapter_id in sorted(result["remaining"]):
             lines.append(f"- {chapter_id}: {', '.join(result['remaining'][chapter_id])}")
+        lines.append("")
+    if result.get("blocking_steps"):
+        lines.append("## 未通过的确定性修复步骤")
+        lines.append("")
+        for name in result["blocking_steps"]:
+            lines.append(f"- `{name}` 返回 ok=false")
         lines.append("")
     if not diff_records:
         lines.append("（本次扫描待处理=0，无重跑）")
@@ -19837,8 +20303,10 @@ def consolidate_dirty_chapters(
               f"(重跑 {len(result['rerun'])} chunk, {result['rounds']} 轮)")
     else:
         total_left = sum(len(v) for v in result["remaining"].values())
-        print(f"❌ [Consolidate] 未收敛: 仍余 {total_left} 个待处理 chunk"
-              f"（max_rounds={rounds_cap} 已用尽）")
+        print(f"❌ [Consolidate] 未收敛: 仍余 {total_left} 个待处理 chunk")
+        if result.get("blocking_steps"):
+            print("   未通过的确定性修复步骤: "
+                  + ", ".join(result["blocking_steps"]))
         for chapter_id in sorted(result["remaining"]):
             print(f"   {chapter_id}: {', '.join(result['remaining'][chapter_id])}")
     return result
@@ -19878,6 +20346,9 @@ def run_final_gate(
         的 text_content；章号复用不得把旧书 COMPLETED 当作新书已完成
     ⑯ 风格剖面新鲜度：profile 必须记录并匹配当前全书章源哈希
     ⑰ 决策源文出处：Decision DB 的 source_key 必须仍存在于当前书源中
+    ⑱ 考据注链路：剖面要求 markdown_footnote 时，reference-notes 必须留下
+       当前构建的覆盖报告；notes-normalize 后的 --verify 报告必须与最终
+       merged 哈希一致，有合格候选却一条也未落注即红
     任一为红 → ok=False（translate_book.sh 以非零退出中止 / ⛔）。
     """
     root = Path(project_root) if project_root else Path(__file__).resolve().parent.parent
@@ -20568,6 +21039,248 @@ def run_final_gate(
         stats["decision_source"] = {"error": str(_ds_exc)}
         failures.append(f"⑰ 决策源文出处核验异常: {_ds_exc}")
 
+    # ⑱ Reference Agent 的“保留并加注”必须有实际消费者。剖面要求 Markdown
+    # 脚注时，reference-notes 的覆盖报告是交付证据；不能因为润色禁止自创脚注
+    # 就让整本书静默退化成零注。
+    try:
+        _ref_profile_path = root / "input" / "book_profile.json"
+        _ref_policy = ""
+        if _ref_profile_path.exists():
+            try:
+                _ref_profile = json.loads(_ref_profile_path.read_text(encoding="utf-8"))
+                _ref_policy = str(_ref_profile.get("footnote_policy") or "").strip().lower()
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as _ref_profile_exc:
+                warnings.append(f"⑱ 剖面脚注策略读取失败: {_ref_profile_exc}")
+        _ref_report_path = out_root / "reference_note_coverage.json"
+        _ref_merged_text = None
+        try:
+            from src.book_lint import resolve_book_output_path
+            _ref_merged = Path(resolve_book_output_path(
+                project_root=str(root), output_dir=str(out_root),
+                prefer_existing=True))
+            if _ref_merged.exists():
+                _ref_merged_text = _ref_merged.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as _ref_merged_exc:
+            warnings.append(f"⑱ 成稿读取失败: {_ref_merged_exc}")
+
+        if not _ref_policy:
+            # Keep the eighteenth gate item visible even when the profile does
+            # not declare a footnote policy.  A silent omission makes an
+            # eighteen-item contract look like seventeen items in production
+            # logs and hides whether the check was skipped or accidentally
+            # disabled.
+            stats["reference_notes"] = {
+                "status": "not_required",
+                "applicable": False,
+                "policy": "missing",
+                "evidence_checked": 0,
+            }
+        elif _ref_policy != "markdown_footnote":
+            _foot_defs = re.findall(
+                r"(?m)^\[\^([^\]]+)\]:", _ref_merged_text or "")
+            stats["reference_notes"] = {
+                "status": "policy_checked",
+                "applicable": True,
+                "policy": _ref_policy,
+                "footnote_definitions": len(_foot_defs),
+                "evidence_checked": 0,
+            }
+            if _foot_defs:
+                failures.append(
+                    "⑱ 成书脚注制式与剖面策略不一致: "
+                    f"policy={_ref_policy}, markdown_definitions={len(_foot_defs)}"
+                    f"，样例={_foot_defs[:5]}")
+        else:
+            stats["reference_notes"] = {
+                "status": "missing",
+                "applicable": True,
+                "policy": _ref_policy,
+                "selected": 0,
+                "inserted": 0,
+                "existing": 0,
+                "not_found": 0,
+                "evidence_checked": 0,
+            }
+        if _ref_policy == "markdown_footnote":
+            if not _ref_report_path.exists():
+                failures.append(
+                    "⑱ 剖面要求 markdown_footnote，但缺少 "
+                    "output/reference_note_coverage.json（reference-notes 未运行）")
+            else:
+                try:
+                    _ref_report = json.loads(_ref_report_path.read_text(encoding="utf-8"))
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError) as _ref_exc:
+                    failures.append(f"⑱ reference_note_coverage.json 读取失败: {_ref_exc}")
+                    _ref_report = None
+                if _ref_report is not None:
+                    _ref_stats = _ref_report.get("stats") or {}
+                    _ref_status = str(_ref_report.get("status") or "unknown")
+                    _ref_selected = int(_ref_stats.get("selected") or 0)
+                    _ref_delivered = (int(_ref_report.get("inserted") or 0)
+                                      + int(_ref_report.get("existing") or 0))
+                    stats["reference_notes"] = {
+                        "status": _ref_status,
+                        "applicable": True,
+                        "policy": _ref_policy,
+                        "selected": _ref_selected,
+                        "inserted": int(_ref_report.get("inserted") or 0),
+                        "existing": int(_ref_report.get("existing") or 0),
+                        "not_found": int(_ref_report.get("not_found") or 0),
+                        "evidence_checked": 0,
+                    }
+                    if _ref_status in {"merged_missing", "decision_db_missing"}:
+                        failures.append(f"⑱ reference-notes 制品缺失: status={_ref_status}")
+                    elif _ref_status == "dry_run":
+                        failures.append(
+                            "⑱ reference-notes 只有 dry-run 报告；交付前必须 --apply")
+                    elif _ref_status not in {"applied", "up_to_date", "verified", "no_candidates"}:
+                        failures.append(
+                            f"⑱ reference-notes 状态不可交付: status={_ref_status}")
+                    elif _ref_status in {"applied", "up_to_date", "verified"}:
+                        _ref_after = str(_ref_report.get("merged_sha256_after") or "")
+                        if _ref_merged_text is None:
+                            failures.append(
+                                "⑱ 覆盖报告无法核对当前合并稿: 成稿不存在或不可读")
+                        else:
+                            _ref_actual = hashlib.sha256(
+                                _ref_merged_text.encode("utf-8")).hexdigest()
+                            if not _ref_after:
+                                failures.append(
+                                    "⑱ 覆盖报告缺少 merged_sha256_after，无法证明"
+                                    "它作用于当前合并稿")
+                            elif _ref_after != _ref_actual:
+                                failures.append(
+                                    "⑱ 覆盖报告哈希与当前合并稿不一致；"
+                                    "先重跑 reference-notes --apply")
+                        _ref_counts = {
+                            "existing": int(_ref_report.get("existing") or 0),
+                            "inserted": int(_ref_report.get("inserted") or 0),
+                        }
+                        _ref_evidence: list = []
+                        _ref_evidence_bad = False
+                        for _ref_kind, _ref_count in _ref_counts.items():
+                            _ref_key = f"{_ref_kind}_evidence"
+                            _ref_value = _ref_report.get(_ref_key)
+                            if _ref_count > 0 and not _ref_value:
+                                failures.append(
+                                    f"⑱ reference-notes 声称 {_ref_kind}={_ref_count}，"
+                                    f"但 {_ref_key} 未逐条记录；无法证明成稿真有其注")
+                                _ref_evidence_bad = True
+                                continue
+                            if _ref_value is None:
+                                _ref_value = []
+                            if not isinstance(_ref_value, list):
+                                failures.append(
+                                    f"⑱ {_ref_key} 不是列表，无法核验")
+                                _ref_evidence_bad = True
+                                continue
+                            if len(_ref_value) != _ref_count:
+                                failures.append(
+                                    f"⑱ {_ref_key} 条数 {len(_ref_value)} 与 "
+                                    f"{_ref_kind}={_ref_count} 不一致")
+                                _ref_evidence_bad = True
+                            _ref_evidence.extend(_ref_value)
+                        if (_ref_evidence and _ref_merged_text is not None
+                                and not _ref_evidence_bad):
+                            try:
+                                from src.reference_notes import (
+                                    verify_reference_note_evidence,
+                                )
+                            except ImportError:
+                                verify_reference_note_evidence = globals().get(
+                                    "verify_reference_note_evidence")
+                                if verify_reference_note_evidence is None:
+                                    raise
+                            _ref_ev = verify_reference_note_evidence(
+                                _ref_merged_text, _ref_evidence)
+                            stats["reference_notes"]["evidence_checked"] = int(
+                                _ref_ev.get("checked") or 0)
+                            if not _ref_ev.get("ok"):
+                                _ref_failures = _ref_ev.get("failures") or []
+                                failures.append(
+                                    f"⑱ 覆盖证据与成稿不一致: "
+                                    f"{len(_ref_failures)} 条失败；样例="
+                                    f"{_ref_failures[:5]}")
+                        if (_ref_report.get("policy")
+                                and str(_ref_report.get("policy")) != _ref_policy):
+                            failures.append(
+                                "⑱ 覆盖报告的脚注策略与当前剖面不一致: "
+                                f"report={_ref_report.get('policy')}, "
+                                f"profile={_ref_policy}")
+                        try:
+                            from src.reference_notes import (
+                                REFERENCE_NOTES_MAX_NOTES,
+                                extract_reference_note_candidates,
+                            )
+                        except ImportError:
+                            REFERENCE_NOTES_MAX_NOTES = globals().get(
+                                "REFERENCE_NOTES_MAX_NOTES", 400)
+                            extract_reference_note_candidates = globals().get(
+                                "extract_reference_note_candidates")
+                            if extract_reference_note_candidates is None:
+                                raise
+                        _reported_max_notes = _ref_stats.get("max_notes")
+                        if _reported_max_notes is not None:
+                            try:
+                                _reported_max_notes_int = int(_reported_max_notes)
+                            except (TypeError, ValueError):
+                                failures.append(
+                                    "⑱ coverage 报告 max_notes 非法: "
+                                    f"{_reported_max_notes!r}")
+                            else:
+                                if _reported_max_notes_int != REFERENCE_NOTES_MAX_NOTES:
+                                    failures.append(
+                                        "⑱ coverage 报告 max_notes 与固定契约不一致: "
+                                        f"report={_reported_max_notes_int}, "
+                                        f"contract={REFERENCE_NOTES_MAX_NOTES}")
+                        _ref_expected = extract_reference_note_candidates(
+                            root / "db" / "decision_db.sqlite",
+                            project_root=root,
+                            merged_text=_ref_merged_text or "",
+                            min_score=0,
+                            max_notes=REFERENCE_NOTES_MAX_NOTES,
+                        )
+                        _expected_candidates = _ref_expected.get("candidates") or []
+                        _expected_scope = {
+                            str(c.get("translation") or "").strip()
+                            for c in _expected_candidates
+                            if str(c.get("translation") or "").strip()
+                        }
+                        _evidence_scope = {
+                            str(item.get("translation") or "").strip()
+                            for item in _ref_evidence
+                            if isinstance(item, dict)
+                            and str(item.get("translation") or "").strip()
+                        }
+                        _missing_scope = sorted(_expected_scope - _evidence_scope)
+                        stats["reference_notes"].update({
+                            "eligible_unique": len(_expected_scope),
+                            "covered_unique": len(
+                                _expected_scope & _evidence_scope),
+                            "uncovered_unique": len(_missing_scope),
+                        })
+                        if _missing_scope:
+                            failures.append(
+                                "⑱ RETAIN_AND_ANNOTATE 全量覆盖不足: "
+                                f"eligible={len(_expected_scope)}, "
+                                f"covered={len(_expected_scope & _evidence_scope)}, "
+                                f"missing={len(_missing_scope)}；样例="
+                                f"{_missing_scope[:8]}")
+                        if int(_ref_report.get("not_found") or 0) > 0:
+                            failures.append(
+                                "⑱ reference-notes 有已判定但无法落位的候选: "
+                                f"not_found={int(_ref_report.get('not_found') or 0)}")
+                    if (_ref_status in {"applied", "up_to_date", "verified"}
+                            and _ref_selected > 0 and _ref_delivered == 0):
+                        failures.append(
+                            "⑱ Decision DB 有合格加注候选，但成稿一条也未落注")
+                    elif _ref_status == "no_candidates" and _ref_selected == 0:
+                        warnings.append(
+                            "⑱ 剖面要求 Markdown 脚注，但 reference-notes 无合格候选")
+    except Exception as _ref_exc:
+        stats["reference_notes"] = {"error": str(_ref_exc)}
+        failures.append(f"⑱ 考据注链路核验异常: {_ref_exc}")
+
     if stats["tasks"] == 0 and db_file.exists():
         failures.append("① workflow.db 无任务行（未 init？）")
 
@@ -20667,6 +21380,18 @@ def run_final_gate(
     else:
         print(f"  ⑰ 决策源文: status={_dss.get('status', '-')}, "
               f"absent={_dss.get('absent', 0)}")
+    _rns = stats.get("reference_notes") or {}
+    if _rns.get("error"):
+        print(f"  ⑱ 考据注: 异常 {_rns['error']}")
+    elif _rns.get("applicable") is False:
+        print(f"  ⑱ 考据注: 不适用 (footnote_policy={_rns.get('policy', 'missing')})")
+    elif _rns:
+        print(f"  ⑱ 考据注: status={_rns.get('status', '-')}, "
+              f"selected={_rns.get('selected', 0)}, "
+              f"inserted={_rns.get('inserted', 0)}, "
+              f"existing={_rns.get('existing', 0)}, "
+              f"not_found={_rns.get('not_found', 0)}, "
+              f"evidence_checked={_rns.get('evidence_checked', 0)}")
     for f in failures:
         print(f"  ❌ {f}")
     if result["ok"]:
@@ -20682,7 +21407,8 @@ _INSTANCE_GUARD_FD: Optional[int] = None
 
 _MUTATING_COMMANDS = {"pipeline", "init", "split", "style-profile", "story-graph",
                       "golden", "golden-gate",
-                      "consolidate", "finalize", "notes-normalize", "requeue",
+                      "consolidate", "finalize", "notes-normalize",
+                      "reference-notes", "requeue",
                       "rescue", "qa-report", "recalibrate-critic", "proofread",
                       "book-repair", "book-link-audit", "name-authority-align",
                       "decision-authority-align",
@@ -20841,6 +21567,9 @@ def _command_needs_lock(command: str, args: object) -> bool:
             args, "apply", False):
         return True
     return False
+
+
+CHAPTER_STRUCTURE_FILENAME = "chapter_structure.json"
 
 
 _AUDIT_CHAPTER_FLOOR = 0.90
@@ -21167,12 +21896,177 @@ def _mark_verse_elements(soup) -> None:
             el[_VERSE_TAG_ATTR] = 'heuristic'
 
 
+def _epub_toc_path_index(book) -> Tuple[dict, dict]:
+    """Return TOC ancestry for anchors and non-anchored documents.
+
+    EPUB navigation is a tree, but ``_epub_extract_chapters`` historically
+    flattened it to leaf titles.  A book whose three Parts each restart at
+    Chapter 1 therefore produced three indistinguishable ``# Chapter 1``
+    headings.  This index keeps the parent labels without changing chapter
+    text or any source-file hash.
+    """
+    anchor_paths: dict = {}
+    href_paths: dict = {}
+
+    def _href_key(href: str) -> Tuple[str, str]:
+        raw = str(href or "").strip()
+        if not raw:
+            return "", ""
+        path, sep, anchor = raw.partition("#")
+        name = path.replace("\\", "/").rsplit("/", 1)[-1]
+        return name, anchor if sep else ""
+
+    def _walk(item, parents: list) -> None:
+        if isinstance(item, tuple):
+            section, children = item
+            title = str(getattr(section, "title", "") or "").strip()
+            href = str(getattr(section, "href", "") or "")
+            name, anchor = _href_key(href)
+            register = anchor_paths if anchor else href_paths
+            key = anchor if anchor else name
+            if key:
+                register.setdefault(key, list(parents))
+            child_parents = list(parents)
+            if title:
+                child_parents.append(title)
+            for child in (children or []):
+                _walk(child, child_parents)
+            return
+        title = str(getattr(item, "title", "") or "").strip()
+        href = str(getattr(item, "href", "") or "")
+        name, anchor = _href_key(href)
+        key = anchor if anchor else name
+        if key:
+            register = anchor_paths if anchor else href_paths
+            register.setdefault(key, list(parents))
+
+    try:
+        toc = list(book.toc or [])
+    except Exception:
+        toc = []
+    for item in toc:
+        _walk(item, [])
+    return anchor_paths, href_paths
+
+
+def _build_chapter_structure_manifest(
+    chapters: list,
+    toc_paths: dict,
+    source_path: str = "",
+) -> dict:
+    """Build the deterministic Part/Chapter hierarchy sidecar."""
+    from datetime import datetime
+
+    rows = []
+    titles = Counter()
+    for chapter_id, markdown in chapters:
+        title = ""
+        for line in str(markdown or "").split("\n")[:10]:
+            value = line.strip()
+            if value.startswith("# "):
+                title = value[2:].strip()
+                break
+        path = [str(x).strip() for x in (toc_paths.get(chapter_id) or [])
+                if str(x).strip()]
+        rows.append({
+            "chapter_id": chapter_id,
+            "title": title,
+            "toc_path": path,
+        })
+        titles[title] += 1
+
+    duplicate_titles = sorted(
+        title for title, count in titles.items() if title and count > 1)
+    missing_paths = [
+        row["chapter_id"] for row in rows
+        if row["title"] in duplicate_titles and not row["toc_path"]
+    ]
+    ambiguous_paths = []
+    for title in duplicate_titles:
+        group = [tuple(row["toc_path"]) for row in rows
+                 if row["title"] == title]
+        if len(set(group)) < len(group):
+            ambiguous_paths.extend(
+                row["chapter_id"] for row in rows
+                if row["title"] == title and tuple(row["toc_path"]) in {
+                    path for path in group if group.count(path) > 1})
+
+    part_keys = []
+    for row in rows:
+        key = tuple(row["toc_path"])
+        if key and key not in part_keys:
+            part_keys.append(key)
+    parts = []
+    for index, key in enumerate(part_keys, 1):
+        parts.append({
+            "index": index,
+            "title": " / ".join(key),
+            "path": list(key),
+            "chapter_ids": [
+                row["chapter_id"] for row in rows
+                if tuple(row["toc_path"]) == key],
+        })
+    chapter_paths = {
+        row["chapter_id"]: row["toc_path"] for row in rows if row["toc_path"]}
+    complete = not missing_paths and not ambiguous_paths
+    return {
+        "schema_version": 1,
+        "generated_at": datetime.now().isoformat(timespec="seconds"),
+        "source_path": str(source_path or ""),
+        "parts": parts,
+        "chapters": rows,
+        "chapter_paths": chapter_paths,
+        "duplicate_chapter_titles": duplicate_titles,
+        "missing_structure_for": missing_paths,
+        "ambiguous_structure_for": sorted(set(ambiguous_paths)),
+        "complete": complete,
+    }
+
+
+def _audit_chapter_structure(chapters: list, chapter_structure: Optional[dict]) -> dict:
+    titles = Counter()
+    chapter_titles = {}
+    for chapter_id, markdown in chapters:
+        title = ""
+        for line in str(markdown or "").split("\n")[:10]:
+            value = line.strip()
+            if value.startswith("# "):
+                title = value[2:].strip()
+                break
+        chapter_titles[chapter_id] = title
+        titles[title] += 1
+    duplicate_titles = sorted(
+        title for title, count in titles.items() if title and count > 1)
+    payload = chapter_structure if isinstance(chapter_structure, dict) else {}
+    raw_paths = payload.get("chapter_paths") if isinstance(payload, dict) else {}
+    paths = raw_paths if isinstance(raw_paths, dict) else {}
+    missing = []
+    collisions = []
+    for title in duplicate_titles:
+        group = [cid for cid, value in chapter_titles.items() if value == title]
+        local_paths = [tuple(paths.get(cid) or []) for cid in group]
+        missing.extend(cid for cid, path in zip(group, local_paths) if not path)
+        if len(set(local_paths)) < len(local_paths):
+            collisions.extend(group)
+    parts = payload.get("parts") if isinstance(payload, dict) else []
+    ok = not missing and not collisions
+    return {
+        "ok": ok,
+        "parts": len(parts or []),
+        "duplicate_chapter_titles": duplicate_titles,
+        "missing_structure_for": sorted(set(missing)),
+        "ambiguous_structure_for": sorted(set(collisions)),
+        "complete": bool(payload.get("complete")) if payload else False,
+    }
+
+
 def run_conversion_audit(
     chapter_sources: dict,
     chapters: list,
     skipped_docs: list,
     output_path,
     threshold: float = _AUDIT_COVERAGE_THRESHOLD,
+    chapter_structure: Optional[dict] = None,
 ) -> dict:
     """转换完整性审计：oracle token 多重集 vs md 产出 token 多重集。
 
@@ -21249,7 +22143,9 @@ def run_conversion_audit(
 
     overall = (1.0 - total_missing / total_oracle) if total_oracle else 1.0
     min_cov = min((r['coverage'] for r in chapter_results.values()), default=1.0)
-    ok = overall >= threshold and min_cov >= _AUDIT_CHAPTER_FLOOR
+    structure_result = _audit_chapter_structure(chapters, chapter_structure)
+    ok = (overall >= threshold and min_cov >= _AUDIT_CHAPTER_FLOOR
+          and structure_result["ok"])
 
     report = [
         '# 转换完整性审计报告 (T1)',
@@ -21258,6 +22154,9 @@ def run_conversion_audit(
         f'- 阈值: 全书覆盖率 ≥ {threshold * 100:.1f}%；单章下限 {_AUDIT_CHAPTER_FLOOR * 100:.0f}%',
         f'- 全书覆盖率: {overall * 100:.3f}%',
         f'- 策略豁免 token 数（许可证/目录区域）: {total_whitelisted}',
+        f'- 目录结构: {structure_result["parts"]} 个父级分部；'
+        f'重复叶子标题 {len(structure_result["duplicate_chapter_titles"])} 组',
+        f'- 结构结论: {"✅ 通过" if structure_result["ok"] else "❌ 未通过"}',
         f'- 结论: {"✅ 通过" if ok else "❌ 未通过"}',
         '',
         '## 逐章覆盖率',
@@ -21269,6 +22168,26 @@ def run_conversion_audit(
         report.append(
             f"| {ch_id} | {r['sources']} | {r['oracle_tokens']} | "
             f"{r['missing']} | {r['coverage'] * 100:.3f}% |")
+
+    report.append('')
+    report.append('## 目录层级完整性')
+    report.append('')
+    if structure_result["duplicate_chapter_titles"]:
+        report.append(
+            '- 重复叶子标题: ' +
+            '、'.join(structure_result["duplicate_chapter_titles"]))
+    else:
+        report.append('- 无重复叶子标题')
+    if structure_result["missing_structure_for"]:
+        report.append(
+            '- ❌ 缺少父级分部: ' +
+            '、'.join(structure_result["missing_structure_for"]))
+    if structure_result["ambiguous_structure_for"]:
+        report.append(
+            '- ❌ 同一分部内仍有重复标题: ' +
+            '、'.join(structure_result["ambiguous_structure_for"]))
+    if structure_result["ok"]:
+        report.append('- ✅ 每个重复叶子标题都有可区分父级；merge 后 H1 唯一')
 
     report.append('')
     report.append(f'## 未覆盖片段 Top-{_AUDIT_MAX_MISSING_SPANS}')
@@ -21300,6 +22219,7 @@ def run_conversion_audit(
         'overall': overall,
         'chapter_results': chapter_results,
         'missing_spans': missing_spans[:_AUDIT_MAX_MISSING_SPANS],
+        'structure': structure_result,
         'report_path': str(output_path),
     }
 
@@ -22338,50 +23258,181 @@ def chapter_heading(project_root, chapter_id: str, style: str = None) -> str:
     bilingual: "第一章 掉进兔子洞（Down the Rabbit-Hole）"
     zh:        "第一章 掉进兔子洞"
     keep:      input/<ch>.md 原始 H1（清理 Gutenberg 前缀）
+
+    当 EPUB 的多个 Part 各自从 Chapter 1 重新编号时，叶子标题本身必然重复。
+    切分器保存的 ``input/chapter_structure.json`` 给出原始父级目录；merge 只在
+    标题重复时前置父级（如“第一部 第一章（Chapter 1）”）。旧输入没有结构清单
+    时，按章节编号重置点确定性推断分部，保证成书 H1 仍唯一。
     """
+    from collections import Counter
+
     root = Path(project_root)
-    if style is None:
+
+    requested_style = style
+    if requested_style is None:
         cfg = _book_config_for_root(root)
         if not cfg:
             cfg = _book_style_config()
-        style = str(cfg.get("chapter_titles", "auto"))
-    orig = ""
-    md = root / "input" / f"{chapter_id}.md"
-    if md.exists():
-        for line in md.read_text(encoding="utf-8").split('\n')[:10]:
-            s = line.strip()
-            if s.startswith('# '):
-                orig = s[2:].strip()
-                break
-    orig_clean = re.sub(r'^The Project Gutenberg eBook of\s*', '', orig)
-    zh = ""
-    out_dir = root / "output" / chapter_id
-    firsts = sorted(out_dir.glob("*_final.json"))
-    if firsts:
-        try:
-            data = json.loads(firsts[0].read_text(encoding="utf-8"))
-            text = data.get("text", "") if isinstance(data, dict) else str(data)
-        except Exception:
-            text = ""
-        for line in text.split('\n')[:20]:
-            m = re.match(
-                r'^#{0,6}\s*(第[一二三四五六七八九十百千零〇\d]+\s*'
-                r'[章部卷篇节](?:\s+[^\n]{1,50})?)\s*$',
-                line.strip())
-            if m and len(m.group(1)) <= 60:
-                zh = re.sub(r'\[\^[^\]]+\]', '', m.group(1)).strip()
-                zh = zh.rstrip('。．.')
-                break
-    if style == "auto":
-        style = "bilingual" if zh else "keep"
-    if style == "keep":
-        return orig_clean or chapter_id
-    if style == "zh":
-        return zh or orig_clean or chapter_id
-    orig_short = re.sub(r'^CHAPTER\s+[IVXLCDM]+\.\s*', '', orig_clean)
-    if zh and orig_short and orig_short not in zh:
-        return f"{zh}（{orig_short}）"
-    return zh or orig_short or chapter_id
+        requested_style = str(cfg.get("chapter_titles", "auto"))
+
+    def _base_heading(cid: str) -> str:
+        orig = ""
+        md = root / "input" / f"{cid}.md"
+        if md.exists():
+            try:
+                lines = md.read_text(encoding="utf-8").split('\n')[:10]
+            except (OSError, UnicodeDecodeError):
+                lines = []
+            for line in lines:
+                s = line.strip()
+                if s.startswith('# '):
+                    orig = s[2:].strip()
+                    break
+        orig_clean = re.sub(r'^The Project Gutenberg eBook of\s*', '', orig)
+        zh = ""
+        out_dir = root / "output" / cid
+        firsts = sorted(out_dir.glob("*_final.json"))
+        if firsts:
+            try:
+                data = json.loads(firsts[0].read_text(encoding="utf-8"))
+                text = data.get("text", "") if isinstance(data, dict) else str(data)
+            except Exception:
+                text = ""
+            for line in text.split('\n')[:20]:
+                m = re.match(
+                    r'^#{0,6}\s*(第[一二三四五六七八九十百千零〇\d]+\s*'
+                    r'[章部卷篇节](?:\s+[^\n]{1,50})?)\s*$',
+                    line.strip())
+                if m and len(m.group(1)) <= 60:
+                    zh = re.sub(r'\[\^[^\]]+\]', '', m.group(1)).strip()
+                    zh = zh.rstrip('。．.')
+                    break
+        effective_style = requested_style
+        if effective_style == "auto":
+            effective_style = "bilingual" if zh else "keep"
+        if effective_style == "keep":
+            return orig_clean or cid
+        if effective_style == "zh":
+            return zh or orig_clean or cid
+        orig_short = re.sub(r'^CHAPTER\s+[IVXLCDM]+\.\s*', '', orig_clean)
+        if zh and orig_short and orig_short not in zh:
+            return f"{zh}（{orig_short}）"
+        return zh or orig_short or cid
+
+    ids = sorted(
+        (p.stem for p in (root / "input").glob("ch*.md")
+         if re.fullmatch(r"ch\d+", p.stem)),
+        key=lambda x: int(x[2:]),
+    )
+    if chapter_id not in ids:
+        ids.append(chapter_id)
+    base = {cid: _base_heading(cid) for cid in ids}
+    current = base.get(chapter_id) or chapter_id
+    dup_counts = Counter(base.values())
+    if not any(count > 1 for count in dup_counts.values()):
+        return current
+
+    structure_paths = {}
+    try:
+        payload = json.loads(
+            (root / "input" / "chapter_structure.json").read_text(encoding="utf-8"))
+        raw_paths = payload.get("chapter_paths") if isinstance(payload, dict) else {}
+        if isinstance(raw_paths, dict):
+            for cid, path in raw_paths.items():
+                if isinstance(path, list):
+                    vals = [str(v).strip() for v in path if str(v).strip()]
+                    if vals:
+                        structure_paths[str(cid)] = vals
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError):
+        structure_paths = {}
+
+    cn_digits = {"0": "零", "1": "一", "2": "二", "3": "三", "4": "四",
+                 "5": "五", "6": "六", "7": "七", "8": "八", "9": "九",
+                 "10": "十", "11": "十一", "12": "十二"}
+    en_num = {
+        "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+        "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+        "eleven": 11, "twelve": 12,
+    }
+
+    def _localize_part(title: str) -> str:
+        value = str(title or "").strip()
+        m = re.fullmatch(
+            r"(Part|Book|Volume)\s+(One|Two|Three|Four|Five|Six|Seven|Eight|"
+            r"Nine|Ten|Eleven|Twelve|\d+)", value, re.IGNORECASE)
+        if not m:
+            return value
+        token = m.group(2).lower()
+        number = int(token) if token.isdigit() else en_num.get(token)
+        if not number:
+            return value
+        numeral = cn_digits.get(str(number), str(number))
+        suffix = "部" if m.group(1).lower() == "part" else "卷"
+        return f"第{numeral}{suffix}"
+
+    def _infer_part_indices() -> dict:
+        groups = {}
+        group = 1
+        seen_in_group = set()
+        previous_number = None
+        for cid in ids:
+            title = base.get(cid) or cid
+            m = re.search(
+                r"第([一二三四五六七八九十百千零〇\d]+)\s*[章部卷篇节]",
+                title)
+            number = None
+            if m:
+                token = m.group(1)
+                if token.isdigit():
+                    number = int(token)
+                else:
+                    cn_map = {
+                        "零": 0, "一": 1, "二": 2, "三": 3, "四": 4,
+                        "五": 5, "六": 6, "七": 7, "八": 8, "九": 9,
+                        "十": 10,
+                    }
+                    if token in cn_map:
+                        number = cn_map[token]
+            reset = title in seen_in_group or (
+                number is not None and previous_number is not None
+                and number <= previous_number)
+            if reset and seen_in_group:
+                group += 1
+                seen_in_group = set()
+            groups[cid] = group
+            seen_in_group.add(title)
+            if number is not None:
+                previous_number = number
+        return groups
+
+    inferred = _infer_part_indices()
+    part_path = structure_paths.get(chapter_id)
+    if part_path:
+        label = " ".join(_localize_part(p) for p in part_path)
+    else:
+        idx = inferred.get(chapter_id, 1)
+        numeral = cn_digits.get(str(idx), str(idx))
+        label = f"第{numeral}部"
+
+    decorated = f"{label} {current}".strip()
+    if dup_counts.get(current, 0) > 1:
+        decorated_values = Counter()
+        for cid in ids:
+            if (base.get(cid) or cid) != current:
+                continue
+            path = structure_paths.get(cid)
+            if path:
+                lab = " ".join(_localize_part(p) for p in path)
+            else:
+                idx = inferred.get(cid, 1)
+                numeral = cn_digits.get(str(idx), str(idx))
+                lab = f"第{numeral}部"
+            decorated_values[f"{lab} {base[cid]}"] += 1
+        if decorated_values.get(decorated, 0) > 1:
+            idx = inferred.get(chapter_id, 1)
+            numeral = cn_digits.get(str(idx), str(idx))
+            decorated = f"第{numeral}部 {current}"
+    return decorated
 
 
 def finalize_outputs(project_root=None, output_dir=None, apply: bool = False) -> dict:
@@ -24296,13 +25347,27 @@ def reconcile_usage_ledger(
                         ("run_id", run_id)):
         if value and not _USAGE_SCOPE_ID_RE.fullmatch(value):
             raise ValueError(f"非法 {name}: {value!r}")
-    records, stats = read_usage_ledger(path)
+    all_records, stats = read_usage_ledger(path)
     records = [
-        row for row in records
+        row for row in all_records
         if _usage_matches_filters(
             row, run_id=run_id, chapter_id=chapter_id, chunk_id=chunk_id,
         )
     ]
+    # Some legitimate recalibration paths execute System One before attaching
+    # chapter/chunk scope.  Keep those rows available for logical-ID matching;
+    # they cannot be credited unless a critic report names the exact ID.
+    if chapter_id or chunk_id:
+        seen_call_uids = {str(r.get("call_uid") or "") for r in records}
+        for row in all_records:
+            if str(row.get("backend") or "") != "typesafe_system_one":
+                continue
+            if str(row.get("chunk_id") or ""):
+                continue
+            uid = str(row.get("call_uid") or "")
+            if uid and uid not in seen_call_uids:
+                records.append(row)
+                seen_call_uids.add(uid)
     failures: List[str] = []
     warnings: List[str] = []
     if stats.get("malformed"):
@@ -24322,9 +25387,13 @@ def reconcile_usage_ledger(
         failures.append(f"成功调用中有 {len(missing_usage)} 条缺少 provider usage")
 
     by_chunk: Dict[str, List[Dict[str, Any]]] = {}
+    by_logical_id: Dict[str, List[Dict[str, Any]]] = {}
     for row in provider_rows:
         if str(row.get("backend") or "") != "typesafe_system_one":
             continue
+        logical_id = str(row.get("logical_call_id") or "")
+        if logical_id:
+            by_logical_id.setdefault(logical_id, []).append(row)
         row_chunk_id = str(row.get("chunk_id") or "")
         if row_chunk_id:
             by_chunk.setdefault(row_chunk_id, []).append(row)
@@ -24357,7 +25426,7 @@ def reconcile_usage_ledger(
         if expected_logical_id:
             critic_identified_reports += 1
         rows = by_chunk.get(report_chunk_id) or []
-        if not rows:
+        if not rows and not expected_logical_id:
             warnings.append(f"{report_chunk_id}: ledger 无当前可核对的 System One 记录")
             continue
         if not expected_logical_id:
@@ -24370,7 +25439,17 @@ def reconcile_usage_ledger(
             r for r in rows
             if str(r.get("logical_call_id") or "") == logical_id
         ]
+        # Consolidate/recalibrate paths can execute a critic batch under a
+        # stable logical_call_id before the per-chunk usage scope is attached.
+        # The logical ID is unique and is exactly what the report records, so
+        # it is stronger evidence than the row's optional chunk attribution.
         if not group:
+            group = list(by_logical_id.get(logical_id) or [])
+        if not group:
+            if not rows:
+                warnings.append(
+                    f"{report_chunk_id}: ledger 无当前可核对的 System One 记录")
+                continue
             warnings.append(
                 f"{report_chunk_id}: critic 报告标记的 logical_call_id 不在账本中"
                 f"（{logical_id or 'empty'}）"
@@ -46579,6 +47658,1093 @@ def verify_book_repairs(
     }
 
 
+REFERENCE_NOTES_SCHEMA_VERSION = 3
+REFERENCE_NOTES_MAX_NOTES = 400
+REFERENCE_NOTES_JSON = "reference_note_coverage.json"
+REFERENCE_NOTES_MD = "reference_note_coverage.md"
+
+_STRATEGY = "RETAIN_AND_ANNOTATE"
+_REF_NOTE_MD_DEF_RE = re.compile(r"^\[\^([^\]]+)\]:\s?(.*)$")
+_REF_NOTE_MD_REF_RE = re.compile(r"\[\^([^\]]+)\](?!:)")
+_H1_SPLIT_RE = re.compile(r"(?m)^(# .*)$")
+
+_META_RE = re.compile(
+    r"保留与加注|保留并加注|保留音译|按约束|直译自|策略池|需加注|应加注|"
+    r"加注说明|翻译策略|策略为|RETAIN_AND_ANNOTATE",
+    re.IGNORECASE,
+)
+_OCR_NOTE_RE = re.compile(r"OCR|讹字|误拼|拼写错误|疑为.{0,8}(?:误|错|截断)")
+
+_GENERIC_SOURCES = {
+    "a", "an", "the", "and", "or", "but", "if", "when", "where", "what",
+    "who", "why", "how", "this", "that", "these", "those", "it", "he",
+    "she", "they", "we", "you", "i", "my", "his", "her", "their", "our",
+    "your", "not", "no", "yes", "god", "o god", "lord", "lady", "sir",
+    "m'lord", "m’lord", "sire", "father", "mother", "son", "daughter",
+    "man", "woman", "boy", "girl", "people", "person", "water", "body",
+    "life", "death", "time", "love", "fear", "power", "hope", "path",
+    "reason", "purpose", "way", "thing", "word", "name", "hand", "eye",
+    "dart", "wake", "wakeshot", "hyde", "juggernaut", "baron", "duke",
+    "guild", "emperor", "princess", "reverend mother", "mahdi", "soor",
+    "worm", "spice", "harkonnen", "atreides", "the duke", "the baron",
+    "the h", "h", "lad", "blotted out", "serving two masters",
+    "pot-?a-?oie", "chukka",
+}
+_GENERIC_TARGETS = {
+    "是的", "不是", "没有", "一个", "一种", "这个", "那个", "他们", "我们",
+    "你们", "自己", "什么", "为什么", "怎么", "这里", "那里", "现在", "后来",
+    "上帝啊", "天哪", "啊", "哦", "嗯", "好", "不", "是", "的",
+}
+
+_REF_NOTE_QUALITY_MARKERS = (
+    "《", "语", "称谓", "称号", "尊称", "组织", "修会", "宗教", "神话",
+    "历史", "制度", "法律", "地点", "行星", "星球", "乐器", "武器",
+    "生物", "药物", "物质", "技术", "仪式", "帝国", "小说", "典故",
+    "圣经", "阿拉伯", "伊斯兰", "希腊", "罗马", "拉丁", "希伯来",
+    "法国", "英国", "传说", "术语", "军衔", "爵位", "机构", "文明",
+    "星系", "部族", "氏族", "民族", "语言", "经", "诗", "引自", "出自",
+    "双关", "隐喻", "谐音", "简称", "缩写", "原名", "本名", "意为",
+    "指的是", "指代", "一种", "来自于", "源于", "源自",
+)
+
+_PERSON_LIKE_TYPES = {"person"}
+_VALID_FOOTNOTE_POLICIES = {"none", "inline", "markdown_footnote"}
+
+
+def _normalize_text(text: str) -> str:
+    return unicodedata.normalize("NFKC", str(text or "")).casefold().strip()
+
+
+def _ref_note_sha256_text(text: str) -> str:
+    return hashlib.sha256(str(text).encode("utf-8")).hexdigest()
+
+
+def _ref_note_now_iso() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def _read_footnote_policy(project_root: Path) -> str:
+    """Read the per-book output contract; missing/corrupt profiles are inline."""
+    profile_path = Path(project_root) / "input" / "book_profile.json"
+    try:
+        profile = json.loads(profile_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return "inline"
+    policy = str(profile.get("footnote_policy") or "inline").strip().lower()
+    return policy if policy in _VALID_FOOTNOTE_POLICIES else "inline"
+
+
+def _connect_reference_decision_db_readonly(
+    db_path: Path,
+) -> sqlite3.Connection:
+    """Open authority input without acquiring write/WAL side effects."""
+    resolved = Path(db_path).resolve()
+    uri = resolved.as_uri() + "?mode=ro"
+    return sqlite3.connect(uri, uri=True)
+
+
+def _ref_note_atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _ref_note_atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
+    _ref_note_atomic_write_text(
+        path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+
+
+def _resolve_merged_path(project_root: Path, output_dir: Path) -> Path:
+    """Resolve the canonical merged file, with a small import-free fallback."""
+    try:
+        from src.book_lint import resolve_book_output_path  # type: ignore
+
+        return Path(resolve_book_output_path(project_root=str(project_root),
+                                             output_dir=str(output_dir),
+                                             prefer_existing=True))
+    except Exception:
+        for name in ("translated_full.md",):
+            p = output_dir / name
+            if p.exists():
+                return p
+        candidates = sorted(output_dir.glob("*.md"))
+        return candidates[0] if candidates else output_dir / "translated_full.md"
+
+
+def _read_source_corpus(project_root: Path) -> str:
+    parts: List[str] = []
+    for path in sorted((project_root / "input").glob("ch??.md")):
+        try:
+            parts.append(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError):
+            continue
+    return "\n".join(parts)
+
+
+def _load_entity_type_index(conn: sqlite3.Connection) -> Tuple[Dict[str, set], Dict[str, set], set]:
+    """Return source->types, canonical->types, and person canonical names."""
+    by_source: Dict[str, set] = defaultdict(set)
+    by_canonical: Dict[str, set] = defaultdict(set)
+    person_canonicals: set = set()
+    try:
+        rows = conn.execute(
+            "SELECT canonical_name, source_names, entity_type, context_names "
+            "FROM entity_registry"
+        ).fetchall()
+    except sqlite3.DatabaseError:
+        return {}, {}, set()
+    for canonical, source_names, entity_type, context_names in rows:
+        typ = str(entity_type or "other").strip().lower() or "other"
+        canon = _normalize_text(str(canonical or ""))
+        if canon:
+            by_canonical[canon].add(typ)
+            if typ in _PERSON_LIKE_TYPES:
+                person_canonicals.add(canon)
+        for field in (source_names, context_names):
+            try:
+                vals = json.loads(field or "[]")
+            except (TypeError, ValueError, json.JSONDecodeError):
+                vals = []
+            if not isinstance(vals, list):
+                continue
+            for value in vals:
+                key = _normalize_text(str(value or ""))
+                if key:
+                    by_source[key].add(typ)
+    return dict(by_source), dict(by_canonical), person_canonicals
+
+
+def _reason_fields(reason: str) -> Tuple[str, str]:
+    reason = str(reason or "")
+    m = re.search(r"【来源】(.*?)(?:\s*\|\s*【策略】|$)", reason, re.S)
+    source_note = re.sub(r"\s+", " ", m.group(1) if m else "").strip()
+    m2 = re.search(r"【依据】(.*)$", reason, re.S)
+    basis = re.sub(r"\s+", " ", m2.group(1) if m2 else "").strip()
+    return source_note, basis
+
+
+def _sanitize_note(text: str, max_chars: int) -> str:
+    text = re.sub(r"\s+", " ", str(text or "")).strip()
+    text = text.strip("“”\"'‘’「」『』 ")
+    # A footnote must stay a footnote: no nested Markdown/link syntax.
+    text = text.replace("[", "［").replace("]", "］").replace("|", "｜")
+    text = re.sub(r"\s*【(?:来源|策略|依据)】\s*", "", text)
+    text = re.sub(r"\s*(?:需|应|可)加注说明.*$", "", text)
+    text = re.sub(r"\s*按.{0,12}(?:策略|约束).*$", "", text)
+    text = text.strip("。； ")
+    if not text:
+        return ""
+    # Keep complete sentences where possible.
+    parts = re.split(r"(?<=[。！？；])", text)
+    out = ""
+    for part in parts:
+        if not part.strip():
+            continue
+        if out and len(out) + len(part) > max_chars:
+            break
+        out += part
+    out = out or text
+    if len(out) > max_chars:
+        out = out[:max_chars].rstrip("，、；： ")
+    if out and out[-1] not in "。！？…":
+        out += "。"
+    return out
+
+
+def _quality_score(source: str, translation: str, note: str, types: set) -> int:
+    score = 0
+    if types and types - _PERSON_LIKE_TYPES:
+        score += 2
+    if any(marker in note for marker in _REF_NOTE_QUALITY_MARKERS):
+        score += 2
+    if len(note) >= 45:
+        score += 1
+    if len(re.findall(r"[\u4e00-\u9fff]", note)) >= 25:
+        score += 1
+    if "《" in note or "Dune" in note:
+        score += 1
+    return score
+
+
+def _translation_is_person_like(translation: str, types: set,
+                                person_canonicals: set) -> bool:
+    if types and types - _PERSON_LIKE_TYPES:
+        return False
+    key = _normalize_text(translation)
+    if not key:
+        return True
+    for canon in person_canonicals:
+        if not canon:
+            continue
+        if key == canon:
+            return True
+        if len(key) >= 3 and len(canon) >= 3:
+            shorter, longer = (key, canon) if len(key) <= len(canon) else (canon, key)
+            if shorter in longer and len(shorter) / max(1, len(longer)) >= 0.6:
+                return True
+    return False
+
+
+def _candidate_eligible(
+    *,
+    source: str,
+    translation: str,
+    note: str,
+    types: set,
+    person_canonicals: set,
+    source_norm: str,
+    merged_norm: str,
+    min_score: int,
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    """Return a mechanically deliverable annotation decision.
+
+    ``RETAIN_AND_ANNOTATE`` is already the Reference Agent's editorial
+    decision.  This layer owns delivery, not a second editorial veto.  Quality
+    score is therefore a deterministic ordering signal only; it must not hide
+    decisions merely because a slogan has no entity type or because a proper
+    name is only one Han character long.
+    """
+    source = str(source or "").strip()
+    translation = str(translation or "").strip()
+    note = _sanitize_note(note, 220)
+    s = _normalize_text(source)
+    t = _normalize_text(translation)
+    if not source or not translation or not note:
+        return None, "empty"
+    if s in _GENERIC_SOURCES or t in _GENERIC_TARGETS:
+        return None, "generic"
+    if len(source) > 400:
+        return None, "source_too_long"
+    if len(note) < 8:
+        return None, "note_too_short"
+    if s not in source_norm:
+        return None, "source_absent"
+    if t not in merged_norm:
+        return None, "translation_absent"
+    if _META_RE.search(note):
+        return None, "meta_note"
+    if re.match(r"^(?:o|oh|ah)\b(?!['’ʼ]\w)", source, re.IGNORECASE):
+        return None, "interjection"
+    if _OCR_NOTE_RE.search(note) and "?" in source:
+        return None, "ocr_noise"
+    score = _quality_score(source, translation, note, types)
+    if _translation_is_person_like(translation, types, person_canonicals):
+        # Pure names remain deliverable, but a concept/title with the same
+        # surface form should win when two decisions share one translation.
+        score -= 2
+    cand = {
+        "decision_id": None,
+        "source": source,
+        "translation": translation,
+        "note": _sanitize_note(note, 180),
+        "score": score,
+        "entity_types": sorted(types),
+    }
+    return cand, "ok"
+
+
+def extract_reference_note_candidates(
+    decision_db_path: Path,
+    *,
+    project_root: Path,
+    merged_text: str,
+    min_score: int = 0,
+    max_notes: int = REFERENCE_NOTES_MAX_NOTES,
+) -> Dict[str, Any]:
+    """Extract every mechanically deliverable annotation decision.
+
+    Quality score is retained as ordering metadata for deterministic selection
+    within a duplicate-translation group.  It is not an eligibility gate.
+    """
+    db_path = Path(decision_db_path)
+    if not db_path.exists():
+        return {"candidates": [], "stats": {"error": "decision_db_missing"},
+                "skipped": {}}
+    source_corpus = _read_source_corpus(project_root)
+    source_norm = _normalize_text(source_corpus)
+    # Definitions are not evidence of a term occurring in prose.
+    merged_for_match = re.sub(
+        r"(?m)^\[\^[^\]]+\]:.*(?:\n(?!\n).*)*", " ", merged_text
+    )
+    merged_for_match = _REF_NOTE_MD_REF_RE.sub(" ", merged_for_match)
+    merged_norm = _normalize_text(merged_for_match)
+    con = _connect_reference_decision_db_readonly(db_path)
+    try:
+        columns = {
+            str(row[1]) for row in con.execute(
+                "PRAGMA table_info(decision_db)").fetchall()
+        }
+        required = {"id", "source_key", "translation", "reason"}
+        if not required.issubset(columns):
+            return {
+                "candidates": [],
+                "stats": {
+                    "error": "decision_db_schema_incomplete",
+                    "missing_columns": sorted(required - columns),
+                },
+                "skipped": {},
+            }
+        by_source, by_canonical, person_canonicals = _load_entity_type_index(con)
+        rows = con.execute(
+            "SELECT id, source_key, translation, COALESCE(reason, '') "
+            "FROM decision_db ORDER BY id"
+        ).fetchall()
+    finally:
+        con.close()
+
+    skipped: Counter = Counter()
+    candidates: List[Dict[str, Any]] = []
+    retain_rows = 0
+    for decision_id, source_key, translation, reason in rows:
+        reason = str(reason or "")
+        if _STRATEGY not in reason.upper():
+            continue
+        retain_rows += 1
+        note_text, _basis = _reason_fields(reason)
+        s = _normalize_text(str(source_key or ""))
+        t = _normalize_text(str(translation or ""))
+        types = set(by_source.get(s, set())) or set(by_canonical.get(t, set()))
+        cand, why = _candidate_eligible(
+            source=str(source_key or ""),
+            translation=str(translation or ""),
+            note=note_text,
+            types=types,
+            person_canonicals=person_canonicals,
+            source_norm=source_norm,
+            merged_norm=merged_norm,
+            min_score=min_score,
+        )
+        skipped[why] += 1
+        if cand is None:
+            continue
+        cand["decision_id"] = int(decision_id)
+        candidates.append(cand)
+
+    # One note per established translation.  Prefer the strongest, most
+    # informative explanation; decision id is only a deterministic tie-breaker.
+    by_translation: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for cand in candidates:
+        by_translation[_normalize_text(cand["translation"])].append(cand)
+    unique: List[Dict[str, Any]] = []
+    for values in by_translation.values():
+        unique.append(max(
+            values,
+            key=lambda c: (int(c["score"]), len(c["note"]),
+                           -int(c["decision_id"] or 0)),
+        ))
+    unique.sort(key=lambda c: (-len(c["translation"]), -int(c["score"]),
+                               int(c["decision_id"] or 0)))
+    selected = unique[:max(0, int(max_notes))]
+    skipped["over_limit"] = max(0, len(unique) - len(selected))
+    stats = {
+        "decision_rows": len(rows),
+        "retain_and_annotate_rows": retain_rows,
+        "eligible_rows": len(candidates),
+        "unique_translations": len(unique),
+        "selected": len(selected),
+        "min_score": int(min_score),
+        "score_role": "ranking_only",
+        "max_notes": int(max_notes),
+        "source_chars": len(source_corpus),
+        "merged_chars": len(merged_text),
+    }
+    return {"candidates": selected, "stats": stats, "skipped": dict(skipped)}
+
+
+def _note_definitions(text: str) -> Dict[str, str]:
+    """Return footnote id -> definition text, including continuation lines."""
+    lines = text.splitlines()
+    defs: Dict[str, str] = {}
+    for i, line in enumerate(lines):
+        m = _REF_NOTE_MD_DEF_RE.match(line)
+        if not m:
+            continue
+        note_id = str(m.group(1))
+        content = str(m.group(2) or "").strip()
+        j = i + 1
+        continuation: List[str] = []
+        while j < len(lines) and lines[j].strip():
+            if _REF_NOTE_MD_DEF_RE.match(lines[j]):
+                break
+            continuation.append(lines[j].strip())
+            j += 1
+        if continuation:
+            content = " ".join([content] + continuation).strip()
+        defs[note_id] = content
+    return defs
+
+
+def _existing_note_keys(text: str) -> Tuple[set, set]:
+    """Return normalized leading headwords and existing footnote ids."""
+    keys: set = set()
+    defs = _note_definitions(text)
+    for content in defs.values():
+        content = re.sub(r"^\*{0,2}\s*", "", content)
+        # Leading forms: “词条”：… / 词条：… / 词条（原名）：…
+        km = re.match(r"^[“\"「『]?([^：:（(\n]{2,48})[”\"」』]?\s*[：:]", content)
+        if not km:
+            km = re.match(r"^[“\"「『]?([^：:（(\n]{2,48})[”\"」』]?\s*[（(]", content)
+        if km:
+            key = _normalize_text(km.group(1))
+            if key:
+                keys.add(key)
+    return keys, set(defs)
+
+
+def _existing_note_contents(text: str) -> List[str]:
+    """Collect footnote definitions and translator-note paragraphs."""
+    out: List[str] = [
+        _normalize_text(content) for content in _note_definitions(text).values()
+    ]
+    for line in text.splitlines():
+        m = re.match(r"^\s*>\s*\*\*译者注：\*\*\s*(.*)$", line)
+        if m:
+            out.append(_normalize_text(m.group(1)))
+    return [x for x in out if x]
+
+
+def _matching_existing_key(translation: str, existing_keys: set) -> Optional[str]:
+    """Return a loose headword collision, used only for an audit warning."""
+    t = _normalize_text(translation)
+    if not t:
+        return None
+    for key in sorted(existing_keys, key=lambda value: (-len(value), value)):
+        if t == key:
+            return key
+        if len(t) >= 3 and len(key) >= 3:
+            shorter, longer = (t, key) if len(t) <= len(key) else (key, t)
+            if shorter in longer and len(shorter) / max(1, len(longer)) >= 0.65:
+                return key
+    return None
+
+
+def _is_existing_translation(translation: str, existing_keys: set) -> bool:
+    """Backward-compatible boolean view of a loose headword collision."""
+    return _matching_existing_key(translation, existing_keys) is not None
+
+
+def _matching_existing_note(note: str,
+                            existing_contents: Sequence[str]) -> Optional[str]:
+    """Return a loose note-body collision, used only for an audit warning."""
+    needle = _normalize_text(note)
+    if len(needle) < 18:
+        return None
+    for content in existing_contents:
+        if needle == content or needle in content or content in needle:
+            return content
+    return None
+
+
+def _note_already_present(note: str, existing_contents: Sequence[str]) -> bool:
+    """Backward-compatible boolean view of a loose note-body collision."""
+    return _matching_existing_note(note, existing_contents) is not None
+
+
+def _is_glossary_line(text: str, pos: int) -> bool:
+    line_start = text.rfind("\n", 0, pos) + 1
+    line = text[line_start:pos]
+    return bool(re.match(r"^\s*(?:[-*+]\s+)?\*\*[^*\n]{1,90}\*\*\s*[：:]", line))
+
+
+def _mask_definitions(text: str) -> str:
+    def _blank(match: re.Match) -> str:
+        return " " * (match.end() - match.start())
+
+    return re.sub(r"(?m)^\[\^[^\]]+\]:.*(?:\n(?!\n).*)*", _blank, text)
+
+
+def _find_free_occurrence(
+    text: str,
+    translation: str,
+    occupied: Sequence[Tuple[int, int]],
+) -> Optional[int]:
+    masked = _mask_definitions(text)
+    needle = translation
+    start = 0
+    while True:
+        pos = masked.find(needle, start)
+        if pos < 0:
+            break
+        start = pos + max(1, len(needle))
+        end = pos + len(needle)
+        line_start = masked.rfind("\n", 0, pos) + 1
+        if masked[line_start:pos].lstrip().startswith("#"):
+            continue
+        if _is_glossary_line(masked, pos):
+            continue
+        tail = masked[end:end + 120]
+        if re.match(r"\s*\[\^[^\]]+\]", tail):
+            continue
+        if any(not (end <= a or pos >= b) for a, b in occupied):
+            continue
+        return pos
+    # NFKC-equivalent punctuation/case differences are common after merge
+    # (for example full-width parentheses in a decision versus ASCII
+    # parentheses in the manuscript).  Fall back to a folded scan while
+    # preserving the original byte offsets used by the caller.
+    folded_chars: List[str] = []
+    folded_offsets: List[int] = []
+    for offset, char in enumerate(masked):
+        folded = unicodedata.normalize("NFKC", char).casefold()
+        for piece in folded:
+            folded_chars.append(piece)
+            folded_offsets.append(offset)
+    folded_text = "".join(folded_chars)
+    folded_needle = _normalize_text(translation)
+    if not folded_needle:
+        return None
+    start = 0
+    while True:
+        folded_pos = folded_text.find(folded_needle, start)
+        if folded_pos < 0:
+            return None
+        start = folded_pos + max(1, len(folded_needle))
+        folded_end = folded_pos + len(folded_needle) - 1
+        pos = folded_offsets[folded_pos]
+        end = folded_offsets[folded_end] + 1
+        if end - pos != len(translation):
+            continue
+        line_start = masked.rfind("\n", 0, pos) + 1
+        if masked[line_start:pos].lstrip().startswith("#"):
+            continue
+        if _is_glossary_line(masked, pos):
+            continue
+        tail = masked[end:end + 120]
+        if re.match(r"\s*\[\^[^\]]+\]", tail):
+            continue
+        if any(not (end <= a or pos >= b) for a, b in occupied):
+            continue
+        return pos
+
+
+def _annotated_occurrence_in_masked(
+    masked: str,
+    translation: str,
+    valid_ids: set,
+) -> Optional[Dict[str, Any]]:
+    """Locate a term occurrence in pre-masked text with a defined note."""
+    if not valid_ids:
+        return None
+
+    def _marker_at(pos: int, end: int) -> Optional[Dict[str, Any]]:
+        marker = re.match(r"[ \t]*\[\^([^\]]+)\]", masked[end:end + 160])
+        if marker and marker.group(1) in valid_ids:
+            return {
+                "position": pos,
+                "note_id": marker.group(1),
+                "marker": marker.group(0).strip(),
+            }
+        # A canonical headword may carry the marker before its parenthetical
+        # alias: ``《泰晤士报》[^42]（The Times）``.  The span itself is still
+        # the annotated translation and must not trigger a duplicate note.
+        for inner in re.finditer(r"\[\^([^\]]+)\]", masked[pos:end]):
+            if inner.group(1) in valid_ids:
+                return {
+                    "position": pos,
+                    "note_id": inner.group(1),
+                    "marker": inner.group(0).strip(),
+                }
+        return None
+
+    start = 0
+    while True:
+        pos = masked.find(translation, start)
+        if pos < 0:
+            # Not necessarily an error: NFKC-equivalent punctuation or case
+            # differences are common after merge.  Fall through to the folded
+            # scan instead of exiting before it can run.
+            break
+        start = pos + max(1, len(translation))
+        end = pos + len(translation)
+        line_start = masked.rfind("\n", 0, pos) + 1
+        if masked[line_start:pos].lstrip().startswith("#"):
+            continue
+        if _is_glossary_line(masked, pos):
+            continue
+        found = _marker_at(pos, end)
+        if found is not None:
+            return found
+
+    folded_chars: List[str] = []
+    folded_offsets: List[int] = []
+    for offset, char in enumerate(masked):
+        folded = unicodedata.normalize("NFKC", char).casefold()
+        for piece in folded:
+            folded_chars.append(piece)
+            folded_offsets.append(offset)
+    folded_mask = "".join(folded_chars)
+    folded_needle = _normalize_text(translation)
+    if not folded_needle:
+        return None
+    start = 0
+    while True:
+        folded_pos = folded_mask.find(folded_needle, start)
+        if folded_pos < 0:
+            break
+        start = folded_pos + max(1, len(folded_needle))
+        folded_end = folded_pos + len(folded_needle) - 1
+        pos = folded_offsets[folded_pos]
+        end = folded_offsets[folded_end] + 1
+        line_start = masked.rfind("\n", 0, pos) + 1
+        if masked[line_start:pos].lstrip().startswith("#"):
+            continue
+        if _is_glossary_line(masked, pos):
+            continue
+        found = _marker_at(pos, end)
+        if found is not None:
+            return found
+
+    # A canonical headword may carry its marker before a parenthetical alias,
+    # e.g. ``《泰晤士报》[^42]（The Times）`` against candidate
+    # ``《泰晤士报》（The Times）``.  The marker splits the printable span, so
+    # scan a view with valid markers elided while retaining original offsets.
+    elided_chars: List[str] = []
+    elided_offsets: List[int] = []
+    cursor = 0
+    for marker_match in re.finditer(r"\[\^([^\]]+)\]", masked):
+        if marker_match.group(1) not in valid_ids:
+            continue
+        for offset in range(cursor, marker_match.start()):
+            folded = unicodedata.normalize("NFKC", masked[offset]).casefold()
+            for piece in folded:
+                elided_chars.append(piece)
+                elided_offsets.append(offset)
+        cursor = marker_match.end()
+    for offset in range(cursor, len(masked)):
+        folded = unicodedata.normalize("NFKC", masked[offset]).casefold()
+        for piece in folded:
+            elided_chars.append(piece)
+            elided_offsets.append(offset)
+    elided_mask = "".join(elided_chars)
+    start = 0
+    while True:
+        elided_pos = elided_mask.find(folded_needle, start)
+        if elided_pos < 0:
+            return None
+        start = elided_pos + max(1, len(folded_needle))
+        elided_end = elided_pos + len(folded_needle) - 1
+        pos = elided_offsets[elided_pos]
+        end = elided_offsets[elided_end] + 1
+        line_start = masked.rfind("\n", 0, pos) + 1
+        if masked[line_start:pos].lstrip().startswith("#"):
+            continue
+        if _is_glossary_line(masked, pos):
+            continue
+        found = _marker_at(pos, end)
+        if found is not None:
+            return found
+
+
+def _annotated_occurrence(
+    text: str,
+    translation: str,
+    note_ids: Optional[set] = None,
+) -> Optional[Dict[str, Any]]:
+    """Locate a prose term occurrence immediately followed by a real note."""
+    definitions = _note_definitions(text)
+    valid_ids = {key for key, value in definitions.items() if value.strip()}
+    if note_ids is not None:
+        valid_ids &= {str(value) for value in note_ids}
+    return _annotated_occurrence_in_masked(
+        _mask_definitions(text), translation, valid_ids)
+
+
+def _has_annotated_translation(text: str, translation: str) -> bool:
+    """Return True when any prose occurrence carries a defined footnote."""
+    return _annotated_occurrence(text, translation) is not None
+
+
+def verify_reference_note_evidence(text: str,
+                                   evidence: Any) -> Dict[str, Any]:
+    """Independently verify report evidence against the actual manuscript.
+
+    A claimed delivered note is valid only when the exact translation is
+    followed by the recorded Markdown marker in prose and that marker has a
+    non-empty definition.  Counts and status fields are never trusted alone.
+    """
+    if not isinstance(evidence, list):
+        return {
+            "ok": False,
+            "checked": 0,
+            "failures": ["evidence 不是列表"],
+        }
+    definitions = _note_definitions(text)
+    masked = _mask_definitions(text)
+    failures: List[str] = []
+    for index, item in enumerate(evidence):
+        if not isinstance(item, dict):
+            failures.append(f"evidence[{index}] 不是对象")
+            continue
+        translation = str(item.get("translation") or "").strip()
+        note_id = str(item.get("note_id") or "").strip()
+        source = str(item.get("source") or "").strip()
+        label = f"evidence[{index}] {source or '?'} → {translation or '?'}"
+        if not translation or not note_id:
+            failures.append(f"{label}: 缺少 translation/note_id")
+            continue
+        if not definitions.get(note_id, "").strip():
+            failures.append(f"{label}: 注 {note_id} 没有非空定义")
+            continue
+        occurrence = _annotated_occurrence_in_masked(
+            masked, translation, {note_id})
+        if occurrence is None:
+            failures.append(
+                f"{label}: 成稿中该译名后没有 [{note_id}] 脚注标记")
+    return {
+        "ok": not failures,
+        "checked": len(evidence),
+        "failures": failures,
+    }
+
+
+def materialize_reference_notes_text(
+    merged_text: str,
+    candidates: Sequence[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Insert deterministic footnote markers/definitions into merged text."""
+    parts = _H1_SPLIT_RE.split(merged_text)
+    existing_keys, existing_ids = _existing_note_keys(merged_text)
+    definitions = _note_definitions(merged_text)
+    valid_existing_ids = {
+        note_id for note_id in existing_ids
+        if definitions.get(note_id, "").strip()
+    }
+    masked_merged = _mask_definitions(merged_text)
+    existing_contents = _existing_note_contents(merged_text)
+    occupied: Dict[int, List[Tuple[int, int]]] = defaultdict(list)
+    insertions: List[Dict[str, Any]] = []
+    already: List[Dict[str, Any]] = []
+    existing_evidence: List[Dict[str, Any]] = []
+    soft_collisions: List[Dict[str, Any]] = []
+    not_found: List[Dict[str, Any]] = []
+
+    for cand in candidates:
+        translation = str(cand.get("translation") or "")
+        if not translation:
+            continue
+        annotated = _annotated_occurrence_in_masked(
+            masked_merged, translation, valid_existing_ids)
+        if annotated is not None:
+            already.append(cand)
+            existing_evidence.append({
+                "source": cand.get("source"),
+                "translation": translation,
+                "note_id": annotated["note_id"],
+                "position": annotated["position"],
+            })
+            continue
+        key_collision = _matching_existing_key(translation, existing_keys)
+        note_collision = _matching_existing_note(
+            str(cand.get("note") or ""), existing_contents)
+        if key_collision is not None or note_collision is not None:
+            reasons: List[Dict[str, Any]] = []
+            if key_collision is not None:
+                reasons.append({
+                    "kind": "translation_key",
+                    "matched": key_collision,
+                })
+            if note_collision is not None:
+                reasons.append({
+                    "kind": "note_content",
+                    "matched": note_collision[:120],
+                })
+            soft_collisions.append({
+                "source": cand.get("source"),
+                "translation": translation,
+                "reasons": reasons,
+            })
+        located: Optional[Tuple[int, int]] = None
+        for idx in range(0, len(parts), 2):
+            segment = parts[idx]
+            if not segment:
+                continue
+            pos = _find_free_occurrence(segment, translation, occupied[idx])
+            if pos is not None:
+                located = (idx, pos)
+                break
+        if located is None:
+            not_found.append(cand)
+            continue
+        idx, pos = located
+        end = pos + len(translation)
+        occupied[idx].append((pos, end))
+        insertions.append({
+            "candidate": cand,
+            "part_index": idx,
+            "position": pos,
+            "translation": translation,
+        })
+
+    if not insertions:
+        return {
+            "text": merged_text,
+            "insertions": [],
+            "already": already,
+            "existing_evidence": existing_evidence,
+            "inserted_evidence": [],
+            "soft_collisions": soft_collisions,
+            "not_found": not_found,
+            "changed": False,
+            "existing_note_ids": sorted(existing_ids),
+        }
+
+    numbered: List[Dict[str, Any]] = []
+    for n, item in enumerate(insertions, 1):
+        item = dict(item)
+        item["note_id"] = f"ref-{n:04d}"
+        numbered.append(item)
+    defs_by_part: Dict[int, List[str]] = defaultdict(list)
+    for item in sorted(numbered, key=lambda x: (x["part_index"], x["position"])):
+        cand = item["candidate"]
+        defs_by_part[item["part_index"]].append(
+            f"[^{item['note_id']}]: {cand['note']}"
+        )
+
+    new_parts = list(parts)
+    for idx in sorted({x["part_index"] for x in numbered}):
+        segment = new_parts[idx]
+        items = [x for x in numbered if x["part_index"] == idx]
+        for item in sorted(items, key=lambda x: x["position"], reverse=True):
+            pos = item["position"]
+            end = pos + len(item["translation"])
+            segment = segment[:end] + f"[^{item['note_id']}]" + segment[end:]
+        defs = defs_by_part.get(idx) or []
+        if defs:
+            segment = segment.rstrip("\n") + "\n\n---\n\n" + "\n".join(defs) + "\n\n"
+        new_parts[idx] = segment
+
+    return {
+        "text": "".join(new_parts),
+        "insertions": numbered,
+        "already": already,
+        "existing_evidence": existing_evidence,
+        "inserted_evidence": [
+            {
+                "source": item["candidate"].get("source"),
+                "translation": item["translation"],
+                "note_id": item["note_id"],
+                "position": item["position"],
+            }
+            for item in numbered
+        ],
+        "soft_collisions": soft_collisions,
+        "not_found": not_found,
+        "changed": True,
+        "existing_note_ids": sorted(existing_ids),
+    }
+
+
+def _report_markdown(report: Dict[str, Any]) -> str:
+    stats = report.get("stats") or {}
+    skipped = report.get("skipped") or {}
+    lines = [
+        "# 考据注覆盖报告 (reference notes)",
+        "",
+        f"- 模式: {'APPLY' if report.get('applied') else 'DRY RUN'}",
+        f"- 状态: {report.get('status', '')}",
+        f"- 合并稿: {report.get('merged_path', '')}",
+        f"- 合并稿字符: {stats.get('merged_chars', 0)}",
+        f"- 决策总数: {stats.get('decision_rows', 0)}；"
+        f"保留并加注: {stats.get('retain_and_annotate_rows', 0)}；"
+        f"通过筛选: {stats.get('eligible_rows', 0)}；"
+        f"去重后: {stats.get('unique_translations', 0)}；"
+        f"候选上限: {stats.get('selected', 0)}",
+        f"- 新增脚注: {report.get('inserted', 0)}；"
+        f"已有真实脚注: {report.get('existing', 0)}；"
+        f"未定位: {report.get('not_found', 0)}",
+        f"- 宽松撞词（仅告警，不抑制落注）: "
+        f"{len(report.get('soft_collisions') or [])}",
+        "",
+    ]
+    if skipped:
+        lines.append("## 筛选淘汰")
+        lines.append("")
+        for key, value in sorted(skipped.items()):
+            lines.append(f"- {key}: {value}")
+        lines.append("")
+    existing_evidence = report.get("existing_evidence") or []
+    if existing_evidence:
+        lines.append("## 已有真实脚注（逐条证据）")
+        lines.append("")
+        for item in existing_evidence:
+            lines.append(
+                f"- `{item.get('source', '')}` → `{item.get('translation', '')}`"
+                f"：`[^{item.get('note_id', '')}]` @ {item.get('position', '-')}"
+            )
+        lines.append("")
+    soft_collisions = report.get("soft_collisions") or []
+    if soft_collisions:
+        lines.append("## 宽松撞词告警（未抑制落注）")
+        lines.append("")
+        for item in soft_collisions:
+            reasons = ", ".join(
+                f"{r.get('kind')}={r.get('matched', '')}"
+                for r in (item.get("reasons") or [])
+            )
+            lines.append(
+                f"- `{item.get('source', '')}` → `{item.get('translation', '')}`"
+                f"：{reasons}"
+            )
+        lines.append("")
+    sample = report.get("samples") or []
+    if sample:
+        lines.append("## 新增样例")
+        lines.append("")
+        for item in sample:
+            lines.append(
+                f"- `{item.get('source', '')}` → `{item.get('translation', '')}`："
+                f"{item.get('note', '')}"
+            )
+        lines.append("")
+    lines += ["---", "*由 reference-notes 子命令自动生成*", ""]
+    return "\n".join(lines)
+
+
+def materialize_reference_notes_outputs(
+    project_root: Optional[Path] = None,
+    output_dir: Optional[Path] = None,
+    *,
+    apply: bool = False,
+    verify_only: bool = False,
+    min_score: int = 0,
+    max_notes: int = REFERENCE_NOTES_MAX_NOTES,
+    json_out: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Materialize reference notes into the merged manuscript."""
+    root = Path(project_root) if project_root else Path(__file__).resolve().parent.parent
+    out_root = Path(output_dir) if output_dir else root / "output"
+    merged_path = _resolve_merged_path(root, out_root)
+    db_path = root / "db" / "decision_db.sqlite"
+    footnote_policy = _read_footnote_policy(root)
+    report: Dict[str, Any] = {
+        "schema_version": REFERENCE_NOTES_SCHEMA_VERSION,
+        "generated_at": _ref_note_now_iso(),
+        "merged_path": str(merged_path),
+        "decision_db": str(db_path),
+        "policy": footnote_policy,
+        "applied": bool(apply),
+        "status": "noop",
+        "inserted": 0,
+        "existing": 0,
+        "not_found": 0,
+        "existing_evidence": [],
+        "inserted_evidence": [],
+        "soft_collisions": [],
+        "not_found_details": [],
+        "stats": {},
+        "skipped": {},
+        "samples": [],
+    }
+    if not merged_path.exists():
+        report["status"] = "merged_missing"
+        report["error"] = f"merged manuscript not found: {merged_path}"
+    elif footnote_policy != "markdown_footnote":
+        report["status"] = "skipped_by_policy"
+        report["error"] = f"footnote_policy={footnote_policy}"
+    elif not db_path.exists():
+        report["status"] = "decision_db_missing"
+        report["error"] = f"decision DB not found: {db_path}"
+    else:
+        original = merged_path.read_text(encoding="utf-8")
+        extraction = extract_reference_note_candidates(
+            db_path,
+            project_root=root,
+            merged_text=original,
+            min_score=min_score,
+            max_notes=max_notes,
+        )
+        candidates = extraction.get("candidates") or []
+        report["stats"] = extraction.get("stats") or {}
+        report["skipped"] = extraction.get("skipped") or {}
+        if not candidates:
+            report["status"] = "no_candidates"
+        else:
+            result = materialize_reference_notes_text(original, candidates)
+            report["inserted"] = len(result.get("insertions") or [])
+            report["existing"] = len(result.get("already") or [])
+            report["not_found"] = len(result.get("not_found") or [])
+            report["existing_evidence"] = result.get("existing_evidence") or []
+            report["inserted_evidence"] = result.get("inserted_evidence") or []
+            report["soft_collisions"] = result.get("soft_collisions") or []
+            report["not_found_details"] = [
+                {
+                    "source": x.get("source"),
+                    "translation": x.get("translation"),
+                }
+                for x in (result.get("not_found") or [])
+            ]
+            report["samples"] = [
+                {
+                    "source": x["candidate"].get("source"),
+                    "translation": x["candidate"].get("translation"),
+                    "note": x["candidate"].get("note"),
+                }
+                for x in (result.get("insertions") or [])[:20]
+            ]
+            report["merged_sha256_before"] = _ref_note_sha256_text(original)
+            report["merged_sha256_after"] = _ref_note_sha256_text(result["text"])
+            delivered_unique = len({
+                _normalize_text(str(item.get("translation") or ""))
+                for item in (report["inserted_evidence"]
+                             + report["existing_evidence"])
+                if str(item.get("translation") or "").strip()
+            })
+            selected = int(report["stats"].get("selected") or 0)
+            not_found = int(report.get("not_found") or 0)
+            report["stats"].update({
+                "delivered_unique": delivered_unique,
+                "missing_unmaterialized": max(
+                    0, selected - delivered_unique - not_found),
+                "coverage_ratio": (
+                    round(delivered_unique / selected, 6) if selected else 1.0),
+            })
+            if verify_only:
+                # Post-normalization evidence refresh: never write prose here.
+                # A non-empty insertion set means notes-normalize exposed a gap;
+                # the gate must fail rather than silently reinsert after the
+                # normalization pass has already finished.
+                evidence_check = verify_reference_note_evidence(
+                    result["text"], report["existing_evidence"])
+                report["evidence_verification"] = evidence_check
+                report["status"] = (
+                    "verified"
+                    if (not result.get("changed") and evidence_check["ok"]
+                        and not_found == 0)
+                    else "coverage_incomplete"
+                )
+            else:
+                if not_found > 0:
+                    report["status"] = "partial"
+                elif not result.get("changed"):
+                    report["status"] = "up_to_date"
+                elif apply:
+                    _ref_note_atomic_write_text(merged_path, result["text"])
+                    report["status"] = "applied"
+                else:
+                    report["status"] = "dry_run"
+
+    json_path = Path(json_out) if json_out else out_root / REFERENCE_NOTES_JSON
+    md_path = out_root / REFERENCE_NOTES_MD
+    _ref_note_atomic_write_json(json_path, report)
+    _ref_note_atomic_write_text(md_path, _report_markdown(report))
+    report["report_json"] = str(json_path)
+    report["report_md"] = str(md_path)
+    return report
+
+
+__all__ = [
+    "REFERENCE_NOTES_SCHEMA_VERSION",
+    "REFERENCE_NOTES_MAX_NOTES",
+    "REFERENCE_NOTES_JSON",
+    "REFERENCE_NOTES_MD",
+    "extract_reference_note_candidates",
+    "materialize_reference_notes_text",
+    "materialize_reference_notes_outputs",
+    "verify_reference_note_evidence",
+]
+
+
 
 try:
     from typesafe_sdk import (
@@ -49050,7 +51216,7 @@ for _sub in ("src.utils", "src.config", "src.agents", "src.core", "src.consisten
              "src.query_gold_set",
              "src.setup_payoff_audit",
              "src.style_profiler", "src.recalibrate", "src.proofread",
-             "src.book_repair"):
+             "src.book_repair", "src.reference_notes"):
     _ensure_real_or_fake(_sub)
 # Round 103 P2: src.judges.* shim 不覆盖真实模块, 仅补 attr.
 # R104 P1 修复: 旧条件 `_existing.__path__` 仅对父 package 有效, 子模块
@@ -49142,6 +51308,7 @@ _SRC_SUBMODULES = {
     "src.core.decision_engine": [
         "DecisionLevel", "DecisionEngine", "query_high_confidence_entities",
         "query_reviewable_entities", "get_sibling_canonicals_by_source",
+        "_shadowed_hard_alias_pairs",
         "detect_cross_person_conflicts", "seed_entity_variants", "SEED_ENTITY_VARIANTS",
             "repair_false_unify_merges",
         "classify_entity_source_name", "is_proper_entity_alias",
@@ -49216,6 +51383,8 @@ _SRC_SUBMODULES = {
                       "_normalize_chapter_title", "_normalize_scores",
                       "_epub_clean_html_text", "_strip_epub_front_matter",
                       "_epub_split_large_doc_by_toc", "_epub_extract_chapters",
+                      "_epub_toc_path_index", "_build_chapter_structure_manifest",
+                      "_audit_chapter_structure", "CHAPTER_STRUCTURE_FILENAME",
                       "_text_detect_chapter_title",
                       # Round 119 T1: 转换完整性审计与标题提取
                       "_epub_extract_title", "_check_title_present",
@@ -49369,6 +51538,14 @@ _SRC_SUBMODULES = {
     "src.book_repair": [
         "BOOK_REPAIR_SCHEMA_VERSION", "BOOK_REPAIR_REPORT_NAME",
         "apply_book_repairs", "verify_book_repairs",
+    ],
+    "src.reference_notes": [
+        "REFERENCE_NOTES_SCHEMA_VERSION", "REFERENCE_NOTES_MAX_NOTES",
+        "REFERENCE_NOTES_JSON",
+        "REFERENCE_NOTES_MD", "extract_reference_note_candidates",
+        "materialize_reference_notes_text",
+        "materialize_reference_notes_outputs",
+        "verify_reference_note_evidence",
     ],
     "src.test_golden_set": ["GoldenSetEvaluator", "_levenshtein_distance", "run_golden_test",
                             "GOLDEN_AB_MATRIX", "_extract_confidence_source",

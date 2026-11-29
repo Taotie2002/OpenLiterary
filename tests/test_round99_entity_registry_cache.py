@@ -38,7 +38,7 @@ def patched_query(monkeypatch):
 
     call_log = []
 
-    def fake_query(conn):
+    def fake_query(conn, source_text=None, for_hard_injection=False):
         call_log.append("called")
         return [
             ("规范主名", json.dumps(["Alice"]), json.dumps(["艾丽", "爱丽丝"])),

@@ -585,6 +585,7 @@ def build_section_4() -> str:
     de = extract_class(src, "DecisionEngine")
     # Round 71: 跨人物冲突 sibling 查找 + 冲突诊断
     helpers = [extract_function(src, f) for f in [
+        "_shadowed_hard_alias_pairs",
         "query_high_confidence_entities",
         "query_reviewable_entities",
         "get_sibling_canonicals_by_source",
@@ -712,7 +713,8 @@ def build_section_11() -> str:
     src = load_module("splitters.py")
     out = section_comment("11", "输入格式适配器 (EpubSplitter / TextSplitter / MdSplitter)")
     # 先提取模块级常量（_SCORE_KEY_NORMALIZATION 给 critic 评分归一化用；_GUTENBERG_* 给 EpubSplitter 用）
-    for name in ("_SCORE_KEY_NORMALIZATION", "_GUTENBERG_HEADER_PATTERNS",
+    for name in ("CHAPTER_STRUCTURE_FILENAME", "_SCORE_KEY_NORMALIZATION",
+                 "_GUTENBERG_HEADER_PATTERNS",
                  "_GUTENBERG_TOC_TITLE_PATTERN", "_GUTENBERG_TOC_ITEM_PATTERN"):
         const_text = extract_constant(src, name).rstrip("\n")
         if const_text:
@@ -1105,7 +1107,7 @@ for _sub in ("src.utils", "src.config", "src.agents", "src.core", "src.consisten
              "src.query_gold_set",
              "src.setup_payoff_audit",
              "src.style_profiler", "src.recalibrate", "src.proofread",
-             "src.book_repair"):
+             "src.book_repair", "src.reference_notes"):
     _ensure_real_or_fake(_sub)
 # Round 103 P2: src.judges.* shim 不覆盖真实模块, 仅补 attr.
 # R104 P1 修复: 旧条件 `_existing.__path__` 仅对父 package 有效, 子模块
@@ -1197,6 +1199,7 @@ _SRC_SUBMODULES = {
     "src.core.decision_engine": [
         "DecisionLevel", "DecisionEngine", "query_high_confidence_entities",
         "query_reviewable_entities", "get_sibling_canonicals_by_source",
+        "_shadowed_hard_alias_pairs",
         "detect_cross_person_conflicts", "seed_entity_variants", "SEED_ENTITY_VARIANTS",
             "repair_false_unify_merges",
         "classify_entity_source_name", "is_proper_entity_alias",
@@ -1271,6 +1274,8 @@ _SRC_SUBMODULES = {
                       "_normalize_chapter_title", "_normalize_scores",
                       "_epub_clean_html_text", "_strip_epub_front_matter",
                       "_epub_split_large_doc_by_toc", "_epub_extract_chapters",
+                      "_epub_toc_path_index", "_build_chapter_structure_manifest",
+                      "_audit_chapter_structure", "CHAPTER_STRUCTURE_FILENAME",
                       "_text_detect_chapter_title",
                       # Round 119 T1: 转换完整性审计与标题提取
                       "_epub_extract_title", "_check_title_present",
@@ -1425,6 +1430,14 @@ _SRC_SUBMODULES = {
         "BOOK_REPAIR_SCHEMA_VERSION", "BOOK_REPAIR_REPORT_NAME",
         "apply_book_repairs", "verify_book_repairs",
     ],
+    "src.reference_notes": [
+        "REFERENCE_NOTES_SCHEMA_VERSION", "REFERENCE_NOTES_MAX_NOTES",
+        "REFERENCE_NOTES_JSON",
+        "REFERENCE_NOTES_MD", "extract_reference_note_candidates",
+        "materialize_reference_notes_text",
+        "materialize_reference_notes_outputs",
+        "verify_reference_note_evidence",
+    ],
     "src.test_golden_set": ["GoldenSetEvaluator", "_levenshtein_distance", "run_golden_test",
                             "GOLDEN_AB_MATRIX", "_extract_confidence_source",
                             "summarize_golden_results", "recommend_golden_combo", "run_golden_ab",
@@ -1515,6 +1528,7 @@ def build_section_13() -> str:
             "canonical_identity_tokens", "canonical_names_related",
             "canonical_variant_forms_related", "is_cross_person_canonical_variant",
             "filter_entity_variant_names",
+            "_shadowed_hard_alias_pairs",
             "_variant_filter_context", "_alias_norm", "ensure_entity_alias_columns",
             "_PERSON_ENTITY_TYPES", "_entity_type_is_person_like", "_canonical_name_index",
             "_en_role_base", "_EN_NON_NAME_COMMON_WORDS",
@@ -1561,13 +1575,16 @@ def build_section_13() -> str:
             "_command_needs_lock",
         ]),
         ("splitters.py", [
+            "CHAPTER_STRUCTURE_FILENAME",
             "_AUDIT_CHAPTER_FLOOR", "_AUDIT_COVERAGE_THRESHOLD", "_AUDIT_MAX_MISSING_SPANS", "_AUDIT_TOC_SCAN_LINES",
             "_AUDIT_TOKEN_RE", "_FALLBACK_BLOCK_TAGS", "_PRIMARY_BLOCK_TAGS", "_VERSE_CLASS_RE",
             "_CHAPTER_TITLE_PATTERNS", "_apply_input_repairs", "_chapter_h1", "_input_prep_cfg", "_prep_key",
             "_VERSE_HEURISTIC_MAX_LINE", "_VERSE_HEURISTIC_MIN_BR", "_VERSE_HEURISTIC_SHORT_RATIO", "_VERSE_TAG_ATTR",
             "_audit_tokens_with_pos", "_audit_whitelist_spans", "_block_element_text", "_build_verse_manifest",
             "_check_title_present", "_el_verse_tag", "_epub_clean_html_text_ex", "_epub_extract_title",
-            "_epub_oracle_text", "_extract_block_text", "_mark_verse_elements", "run_conversion_audit",
+            "_epub_oracle_text", "_extract_block_text", "_mark_verse_elements",
+            "_epub_toc_path_index", "_build_chapter_structure_manifest",
+            "_audit_chapter_structure", "run_conversion_audit",
         ]),
         ("verse.py", [
             "CHUNK_TAGS_VERSION", "VERSE_MANIFEST_VERSION", "_DEFAULT_VERSE_CONFIG", "_block_lines_in_range",
@@ -1629,7 +1646,7 @@ def build_section_13() -> str:
                 "term_form_contracts.py",
                 "setup_payoff_audit.py",
                 "style_profiler.py", "query_gold_set.py", "recalibrate.py",
-                "proofread.py", "book_repair.py"):
+                "proofread.py", "book_repair.py", "reference_notes.py"):
         body = load_module(rel).strip("\n")
         if not body:
             raise SystemExit(f"❌ Section 13.6 空模块: {rel}")

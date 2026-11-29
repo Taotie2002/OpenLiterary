@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sqlite3
 import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -24,6 +25,12 @@ RESCUE_SCHEMA_VERSION = 1
 QA_SCHEMA_VERSION = 1
 QA_JSON_BEGIN = "<!-- SAGATRANS_QA_JSON_BEGIN -->"
 QA_JSON_END = "<!-- SAGATRANS_QA_JSON_END -->"
+
+# Bump this whenever a rescue/Critic/entity rule change can make a previously
+# quarantined artifact succeed without any user-facing artifact changing.
+# The failure ledger stores the epoch with every evidence fingerprint, so an
+# exhausted chunk is automatically reopened once after an algorithm upgrade.
+RESCUE_EVIDENCE_RULES_EPOCH = 2
 
 _API_MARKERS = (
     "api_failure", "api 调用失败", "connection", "timeout", "timed out",
@@ -64,6 +71,81 @@ def _as_int(value: Any, default: int) -> int:
 
 def _as_int_safe(value: Any, default: int) -> int:
     return _as_int(value, default)
+
+
+def _file_sha256(path: Path) -> str:
+    try:
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            for block in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(block)
+        return digest.hexdigest()
+    except OSError:
+        return ""
+
+
+def _entity_registry_digest(root: Path) -> str:
+    """Hash the authority-bearing entity registry snapshot.
+
+    A stale Critic rejection caused by a polluted alias can become invalid when
+    name-authority repair changes registry ownership even though the final/raw/
+    literary bytes are unchanged.  Fingerprinting the registry makes that
+    evidence change visible without coupling the rescue module to the workflow
+    database.
+    """
+    db_path = Path(root) / "db" / "decision_db.sqlite"
+    if not db_path.exists():
+        return ""
+    conn = None
+    try:
+        uri = db_path.resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True)
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='entity_registry'"
+        ).fetchone()
+        if not exists:
+            return ""
+        rows = conn.execute(
+            "SELECT canonical_name, source_names, variant_names, "
+            "quarantined_names, pending_review "
+            "FROM entity_registry ORDER BY canonical_name, source_names"
+        ).fetchall()
+        payload = json.dumps(rows, ensure_ascii=False, separators=(",", ":"))
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    except (OSError, sqlite3.Error):
+        return ""
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def rescue_evidence_fingerprint(
+    root: Path,
+    out_dir: Path,
+    chunk_id: str,
+    source_sha256: str = "",
+) -> str:
+    """Return the evidence snapshot that authorized a rescue decision.
+
+    The digest deliberately covers both inputs and adjudication evidence:
+    source bytes, raw/literary/final drafts, the Critic report, registry
+    authority rows, and the rescue rule epoch.  A changed digest therefore
+    means retrying is not necessarily another identical attempt.
+    """
+    out_dir = Path(out_dir)
+    artifacts: Dict[str, str] = {}
+    for suffix in ("raw", "literary", "final", "critic_report"):
+        artifacts[suffix] = _file_sha256(out_dir / f"{chunk_id}_{suffix}.json")
+    payload = {
+        "schema_version": 1,
+        "rules_epoch": RESCUE_EVIDENCE_RULES_EPOCH,
+        "source_sha256": str(source_sha256 or ""),
+        "artifacts": artifacts,
+        "entity_registry_sha256": _entity_registry_digest(Path(root)),
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True,
+                     separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 def classify_failure(reason: str, stage: str = "") -> str:

@@ -742,50 +742,181 @@ def chapter_heading(project_root, chapter_id: str, style: str = None) -> str:
     bilingual: "第一章 掉进兔子洞（Down the Rabbit-Hole）"
     zh:        "第一章 掉进兔子洞"
     keep:      input/<ch>.md 原始 H1（清理 Gutenberg 前缀）
+
+    当 EPUB 的多个 Part 各自从 Chapter 1 重新编号时，叶子标题本身必然重复。
+    切分器保存的 ``input/chapter_structure.json`` 给出原始父级目录；merge 只在
+    标题重复时前置父级（如“第一部 第一章（Chapter 1）”）。旧输入没有结构清单
+    时，按章节编号重置点确定性推断分部，保证成书 H1 仍唯一。
     """
+    from collections import Counter
+
     root = Path(project_root)
-    if style is None:
+
+    requested_style = style
+    if requested_style is None:
         cfg = _book_config_for_root(root)
         if not cfg:
             cfg = _book_style_config()
-        style = str(cfg.get("chapter_titles", "auto"))
-    orig = ""
-    md = root / "input" / f"{chapter_id}.md"
-    if md.exists():
-        for line in md.read_text(encoding="utf-8").split('\n')[:10]:
-            s = line.strip()
-            if s.startswith('# '):
-                orig = s[2:].strip()
-                break
-    orig_clean = re.sub(r'^The Project Gutenberg eBook of\s*', '', orig)
-    zh = ""
-    out_dir = root / "output" / chapter_id
-    firsts = sorted(out_dir.glob("*_final.json"))
-    if firsts:
-        try:
-            data = json.loads(firsts[0].read_text(encoding="utf-8"))
-            text = data.get("text", "") if isinstance(data, dict) else str(data)
-        except Exception:
-            text = ""
-        for line in text.split('\n')[:20]:
-            m = re.match(
-                r'^#{0,6}\s*(第[一二三四五六七八九十百千零〇\d]+\s*'
-                r'[章部卷篇节](?:\s+[^\n]{1,50})?)\s*$',
-                line.strip())
-            if m and len(m.group(1)) <= 60:
-                zh = re.sub(r'\[\^[^\]]+\]', '', m.group(1)).strip()
-                zh = zh.rstrip('。．.')
-                break
-    if style == "auto":
-        style = "bilingual" if zh else "keep"
-    if style == "keep":
-        return orig_clean or chapter_id
-    if style == "zh":
-        return zh or orig_clean or chapter_id
-    orig_short = re.sub(r'^CHAPTER\s+[IVXLCDM]+\.\s*', '', orig_clean)
-    if zh and orig_short and orig_short not in zh:
-        return f"{zh}（{orig_short}）"
-    return zh or orig_short or chapter_id
+        requested_style = str(cfg.get("chapter_titles", "auto"))
+
+    def _base_heading(cid: str) -> str:
+        orig = ""
+        md = root / "input" / f"{cid}.md"
+        if md.exists():
+            try:
+                lines = md.read_text(encoding="utf-8").split('\n')[:10]
+            except (OSError, UnicodeDecodeError):
+                lines = []
+            for line in lines:
+                s = line.strip()
+                if s.startswith('# '):
+                    orig = s[2:].strip()
+                    break
+        orig_clean = re.sub(r'^The Project Gutenberg eBook of\s*', '', orig)
+        zh = ""
+        out_dir = root / "output" / cid
+        firsts = sorted(out_dir.glob("*_final.json"))
+        if firsts:
+            try:
+                data = json.loads(firsts[0].read_text(encoding="utf-8"))
+                text = data.get("text", "") if isinstance(data, dict) else str(data)
+            except Exception:
+                text = ""
+            for line in text.split('\n')[:20]:
+                m = re.match(
+                    r'^#{0,6}\s*(第[一二三四五六七八九十百千零〇\d]+\s*'
+                    r'[章部卷篇节](?:\s+[^\n]{1,50})?)\s*$',
+                    line.strip())
+                if m and len(m.group(1)) <= 60:
+                    zh = re.sub(r'\[\^[^\]]+\]', '', m.group(1)).strip()
+                    zh = zh.rstrip('。．.')
+                    break
+        effective_style = requested_style
+        if effective_style == "auto":
+            effective_style = "bilingual" if zh else "keep"
+        if effective_style == "keep":
+            return orig_clean or cid
+        if effective_style == "zh":
+            return zh or orig_clean or cid
+        orig_short = re.sub(r'^CHAPTER\s+[IVXLCDM]+\.\s*', '', orig_clean)
+        if zh and orig_short and orig_short not in zh:
+            return f"{zh}（{orig_short}）"
+        return zh or orig_short or cid
+
+    ids = sorted(
+        (p.stem for p in (root / "input").glob("ch*.md")
+         if re.fullmatch(r"ch\d+", p.stem)),
+        key=lambda x: int(x[2:]),
+    )
+    if chapter_id not in ids:
+        ids.append(chapter_id)
+    base = {cid: _base_heading(cid) for cid in ids}
+    current = base.get(chapter_id) or chapter_id
+    dup_counts = Counter(base.values())
+    if not any(count > 1 for count in dup_counts.values()):
+        return current
+
+    structure_paths = {}
+    try:
+        payload = json.loads(
+            (root / "input" / "chapter_structure.json").read_text(encoding="utf-8"))
+        raw_paths = payload.get("chapter_paths") if isinstance(payload, dict) else {}
+        if isinstance(raw_paths, dict):
+            for cid, path in raw_paths.items():
+                if isinstance(path, list):
+                    vals = [str(v).strip() for v in path if str(v).strip()]
+                    if vals:
+                        structure_paths[str(cid)] = vals
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError):
+        structure_paths = {}
+
+    cn_digits = {"0": "零", "1": "一", "2": "二", "3": "三", "4": "四",
+                 "5": "五", "6": "六", "7": "七", "8": "八", "9": "九",
+                 "10": "十", "11": "十一", "12": "十二"}
+    en_num = {
+        "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+        "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+        "eleven": 11, "twelve": 12,
+    }
+
+    def _localize_part(title: str) -> str:
+        value = str(title or "").strip()
+        m = re.fullmatch(
+            r"(Part|Book|Volume)\s+(One|Two|Three|Four|Five|Six|Seven|Eight|"
+            r"Nine|Ten|Eleven|Twelve|\d+)", value, re.IGNORECASE)
+        if not m:
+            return value
+        token = m.group(2).lower()
+        number = int(token) if token.isdigit() else en_num.get(token)
+        if not number:
+            return value
+        numeral = cn_digits.get(str(number), str(number))
+        suffix = "部" if m.group(1).lower() == "part" else "卷"
+        return f"第{numeral}{suffix}"
+
+    def _infer_part_indices() -> dict:
+        groups = {}
+        group = 1
+        seen_in_group = set()
+        previous_number = None
+        for cid in ids:
+            title = base.get(cid) or cid
+            m = re.search(
+                r"第([一二三四五六七八九十百千零〇\d]+)\s*[章部卷篇节]",
+                title)
+            number = None
+            if m:
+                token = m.group(1)
+                if token.isdigit():
+                    number = int(token)
+                else:
+                    cn_map = {
+                        "零": 0, "一": 1, "二": 2, "三": 3, "四": 4,
+                        "五": 5, "六": 6, "七": 7, "八": 8, "九": 9,
+                        "十": 10,
+                    }
+                    if token in cn_map:
+                        number = cn_map[token]
+            reset = title in seen_in_group or (
+                number is not None and previous_number is not None
+                and number <= previous_number)
+            if reset and seen_in_group:
+                group += 1
+                seen_in_group = set()
+            groups[cid] = group
+            seen_in_group.add(title)
+            if number is not None:
+                previous_number = number
+        return groups
+
+    inferred = _infer_part_indices()
+    part_path = structure_paths.get(chapter_id)
+    if part_path:
+        label = " ".join(_localize_part(p) for p in part_path)
+    else:
+        idx = inferred.get(chapter_id, 1)
+        numeral = cn_digits.get(str(idx), str(idx))
+        label = f"第{numeral}部"
+
+    decorated = f"{label} {current}".strip()
+    if dup_counts.get(current, 0) > 1:
+        decorated_values = Counter()
+        for cid in ids:
+            if (base.get(cid) or cid) != current:
+                continue
+            path = structure_paths.get(cid)
+            if path:
+                lab = " ".join(_localize_part(p) for p in path)
+            else:
+                idx = inferred.get(cid, 1)
+                numeral = cn_digits.get(str(idx), str(idx))
+                lab = f"第{numeral}部"
+            decorated_values[f"{lab} {base[cid]}"] += 1
+        if decorated_values.get(decorated, 0) > 1:
+            idx = inferred.get(chapter_id, 1)
+            numeral = cn_digits.get(str(idx), str(idx))
+            decorated = f"第{numeral}部 {current}"
+    return decorated
 
 
 # ── Round 121 L5: 章级注释统一（去重 / 孤儿改锚 / 顺编号）──────────────

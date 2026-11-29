@@ -7,6 +7,7 @@
 Round 71-80 修改均在本模块体现，整合脚本与之保持一致。
 """
 import json
+import hashlib
 import re
 import sys
 import os
@@ -64,7 +65,9 @@ from src.rescue import (
     parse_qa_report,
     qa_report_mismatches,
     recommended_resume_stage,
+    rescue_evidence_fingerprint,
     rescue_config,
+    read_rescue_events,
     write_qa_report,
     write_rescue_report,
 )
@@ -3820,6 +3823,19 @@ class TranslationPipeline:
         budget = _as_int_safe(rescue_config().get("chapter_budget_seconds"), 1800)
         return budget > 0 and (time.monotonic() - float(started)) >= budget
 
+    def _rescue_fingerprint(self, task: Dict[str, Any]) -> str:
+        """Current evidence snapshot for one chunk (never calls an LLM)."""
+        chunk_id = str(task.get("chunk_id") or "")
+        source_sha = str(task.get("source_sha256") or "")
+        if not source_sha:
+            source_sha = hashlib.sha256(
+                str(task.get("text_content") or "").encode("utf-8")
+            ).hexdigest()
+        return rescue_evidence_fingerprint(
+            self._rescue_project_root(), Path(self.output_dir), chunk_id,
+            source_sha256=source_sha,
+        )
+
     def _record_rescue(self, chunk_id: str, task: Dict[str, Any], reason: str,
                        failure_class: str, action: str, result: str,
                        resume_stage: Optional[str] = None,
@@ -3844,7 +3860,70 @@ class TranslationPipeline:
             "resume_stage": resume_stage,
             "result": result,
             "attempt": attempt,
+            "evidence_fingerprint": self._rescue_fingerprint(task),
         })
+
+    def _maybe_rearm_exhausted_failure(
+        self,
+        task: Dict[str, Any],
+        reason: str,
+        failure_class: str,
+        cfg: Dict[str, Any],
+        latest_event: Dict[str, Any],
+        prior_rearms: int,
+    ) -> bool:
+        """Reopen an exhausted PF at most once per changed evidence snapshot.
+
+        Rescue budgets prevent identical retries.  They must not turn a stale
+        rejection into a permanent sentence after the alias authority, Critic
+        input, intermediate draft, or validation rules have changed.  This gate
+        spends a fresh, bounded rescue cycle only when those inputs differ.
+        """
+        max_rearms = _as_int_safe(cfg.get("max_evidence_rearms"), 2)
+        if max_rearms <= 0 or prior_rearms >= max_rearms:
+            return False
+        chunk_id = str(task.get("chunk_id") or "")
+        current = self._rescue_fingerprint(task)
+        previous = str(
+            latest_event.get("evidence_fingerprint")
+            or latest_event.get("fingerprint")
+            or ""
+        )
+        if previous and previous == current:
+            return False
+
+        reset_ids = self.scheduler.reset_rescue_budget(
+            str(task.get("chapter_id") or self.chapter_id),
+            chunk_ids=[chunk_id],
+        )
+        if reset_ids != [chunk_id]:
+            return False
+        refreshed = self.scheduler.get_task(chunk_id)
+        if not isinstance(refreshed, dict):
+            return False
+        stage = recommended_resume_stage(
+            refreshed, failure_class, Path(self.output_dir), 0)
+        if not self._schedule_rescue(
+                refreshed, reason, failure_class, "targeted", stage):
+            return False
+        append_rescue_event(self._rescue_project_root(), {
+            "chunk_id": chunk_id,
+            "chapter": str(refreshed.get("chapter_id") or self.chapter_id),
+            "stage": str(refreshed.get("state") or ""),
+            "failure_class": failure_class,
+            "reason": "evidence changed after quarantine; bounded rescue rearmed",
+            "action": "evidence_rearm",
+            "resume_stage": stage,
+            "result": "queued",
+            "evidence_fingerprint": current,
+            "previous_fingerprint": previous,
+            "rearm_index": prior_rearms + 1,
+        })
+        print(
+            f"♻️ [Rescue] {chunk_id} 证据已变化 → 自动重开一轮 "
+            f"(rearm {prior_rearms + 1}/{max_rearms}, stage={stage})"
+        )
+        return True
 
     def _schedule_rescue(self, task: Dict[str, Any], reason: str,
                          failure_class: str, action: str,
@@ -3967,6 +4046,13 @@ class TranslationPipeline:
         fallback_by_chunk = {
             str(x.get("chunk_id")): x for x in (status.get("fallbacks") or [])
         }
+        latest_by_chunk = latest_events_by_chunk(self._rescue_project_root())
+        rearm_history: Dict[str, int] = {}
+        for event in read_rescue_events(self._rescue_project_root()):
+            cid = str(event.get("chunk_id") or "")
+            if (cid and str(event.get("action") or "") == "evidence_rearm"
+                    and str(event.get("result") or "") == "queued"):
+                rearm_history[cid] = rearm_history.get(cid, 0) + 1
         for task in tasks:
             cid = str(task.get("chunk_id") or "")
             is_pf = task.get("state") == TaskState.PERMANENTLY_FAILED.value
@@ -3975,15 +4061,20 @@ class TranslationPipeline:
                 continue
             attempts = _as_int_safe(task.get("rescue_attempts"), 0)
             pf_requeues = _as_int_safe(task.get("pf_requeues"), 0)
-            if attempts >= _as_int_safe(cfg.get("max_targeted_attempts"), 2) \
-                    and pf_requeues >= _as_int_safe(cfg.get("max_full_requeues"), 1):
-                continue
             reason = str(task.get("last_error") or "")
             if fallback_item and fallback_item.get("reason"):
                 reason = str(fallback_item["reason"])
             if not reason:
                 reason = str(self._rescue_evidence(cid).get("final_reason") or "legacy PF")
             cls = classify_failure(reason)
+            if attempts >= _as_int_safe(cfg.get("max_targeted_attempts"), 2) \
+                    and pf_requeues >= _as_int_safe(cfg.get("max_full_requeues"), 1):
+                if self._maybe_rearm_exhausted_failure(
+                        task, reason, cls, cfg,
+                        latest_by_chunk.get(cid) or {},
+                        rearm_history.get(cid, 0)):
+                    queued += 1
+                continue
             if attempts < _as_int_safe(cfg.get("max_targeted_attempts"), 2):
                 if self._schedule_rescue(task, reason, cls, "targeted"):
                     queued += 1
@@ -5066,7 +5157,8 @@ class TranslationPipeline:
             return []
 
         # P3-1: 改用公共 helper（语义：所有非待核查实体，不过滤 confidence）
-        entities = query_reviewable_entities(self.decision_engine.conn)
+        entities = query_reviewable_entities(
+            self.decision_engine.conn, source_text=source_text)
 
         if not entities:
             return []
@@ -5233,7 +5325,9 @@ class TranslationPipeline:
 
         try:
             from src.core.decision_engine import query_reviewable_entities
-            rows = query_reviewable_entities(self.decision_engine.conn)
+            rows = query_reviewable_entities(
+                self.decision_engine.conn, source_text=source_text,
+                for_hard_injection=True)
         except Exception:
             return {}
         out: Dict[str, str] = {}
@@ -5287,7 +5381,9 @@ class TranslationPipeline:
 
         try:
             from src.core.decision_engine import query_reviewable_entities
-            rows = query_reviewable_entities(self.decision_engine.conn)
+            rows = query_reviewable_entities(
+                self.decision_engine.conn, source_text=source_text,
+                for_hard_injection=True)
         except Exception:
             return {}
         out: Dict[str, List[str]] = {}
@@ -6112,7 +6208,7 @@ def consolidate_dirty_chapters(
           "converged": bool,     # 最终 DIRTY=0
           "rounds": int,         # 实际执行轮数（无 DIRTY 时为 0）
           "rerun": [...],        # 重跑过的 chunk（按发生顺序）
-          "remaining": {...},    # 未收敛残留 {chapter: [chunk_id]}
+          "remaining": {...},    # 未收敛残留（含 PF）{chapter: [chunk_id]}
           "diff_path": str|None,
         }
     """
@@ -6141,7 +6237,9 @@ def consolidate_dirty_chapters(
         "name_authority_align": None,
     }
     if not db_file.exists():
-        print(f"⚠️ [Consolidate] workflow.db 不存在（{db_file}），跳过收敛检查")
+        print(f"❌ [Consolidate] workflow.db 不存在（{db_file}），无法证明收敛")
+        result["converged"] = False
+        result["errors"] = [f"workflow_db_missing:{db_file}"]
         return result
 
     if pipeline_factory is None:
@@ -6360,17 +6458,17 @@ def consolidate_dirty_chapters(
             f"counts={name_only_result.get('counts') or {}}")
 
     def _work_rows():
-        # Round 158: an interrupted run can leave chunks in an active stage
-        # (TRANSLATING_RAW / REWRITING_LITERARY / ...), not only DIRTY.  The
-        # old DIRTY-only scan declared "converged" while those chunks were
-        # still unfinished and then merged stale/missing finals.  Consolidate
-        # must own every resumable state; PERMANENTLY_FAILED stays isolated
-        # for the explicit rescue channel.
+        # Round 158/169: every non-COMPLETED row is a delivery blocker.  An
+        # interrupted run can leave an active stage, and an exhausted PF can
+        # remain after alias/registry repair changed the evidence.  Running the
+        # chapter pipeline gives PF a chance to pass the fingerprint-guarded
+        # automatic rearm; if it still cannot be recovered, consolidate must
+        # report non-convergence instead of declaring a green DIRTY-only book.
         cursor = scheduler.conn.execute(
             "SELECT chapter_id, chunk_id FROM chunk_tasks "
-            "WHERE state NOT IN (?, ?) "
+            "WHERE state != ? "
             "ORDER BY chapter_id ASC, chunk_id ASC",
-            (TaskState.COMPLETED.value, TaskState.PERMANENTLY_FAILED.value),
+            (TaskState.COMPLETED.value,),
         )
         return [tuple(row) for row in cursor.fetchall()]
 
@@ -6385,90 +6483,145 @@ def consolidate_dirty_chapters(
         return data.get("text", "") if isinstance(data, dict) else str(data)
 
     diff_records = []
-    while result["rounds"] < rounds_cap:
-        rows = _work_rows()
-        if not rows:
-            break
-        result["rounds"] += 1
-        round_no = result["rounds"]
-        by_chapter = {}
-        for chapter_id, chunk_id in rows:
-            by_chapter.setdefault(chapter_id, []).append(chunk_id)
-        print(f"🔁 [Consolidate] 第 {round_no}/{rounds_cap} 轮: "
-              f"{len(rows)} 个待续跑 chunk, {len(by_chapter)} 章待收敛")
-        for chapter_id in sorted(by_chapter):
-            chunk_ids = by_chapter[chapter_id]
-            pre_texts = {cid: _read_final_text(chapter_id, cid) for cid in chunk_ids}
-            try:
-                ok = bool(pipeline_factory(chapter_id).run())
-            except Exception as exc:
-                ok = False
-                print(f"  ⚠️ [Consolidate] 章节 {chapter_id} 重跑异常: {exc}")
-            if not ok:
-                print(f"  ⚠️ [Consolidate] 章节 {chapter_id} 重跑未完全通过（fallback 已兜底的可能）")
-            for cid in chunk_ids:
-                diff_records.append({
-                    "round": round_no,
-                    "chapter": chapter_id,
-                    "chunk": cid,
-                    "old": pre_texts.get(cid),
-                    "new": _read_final_text(chapter_id, cid),
-                })
-                result["rerun"].append(cid)
+    pending_final = None
+    article_alias_after = None
+    post_pass_done = False
+    post_pass_no = 0
 
-    # The first alias pass can be blocked by exactly one still-wrong COMPLETED
-    # final.  Pending reconciliation turns that row into DIRTY and the rerun
-    # above repairs it; retry the no-prose shadow merge before the final
-    # outbox scan so the shadow Decision cannot survive into delivery.
-    if run_article_alias_repair and decision_file.exists():
-        if article_alias_applier is None:
-            from src.decision_authority_align import (
-                apply_article_shadow_alias_repairs,
-            )
-            article_alias_applier = lambda: apply_article_shadow_alias_repairs(
-                root, apply=True)
-        try:
-            article_alias_after = article_alias_applier()
-        except Exception as exc:  # noqa: BLE001
-            article_alias_after = {
-                "ok": False, "errors": [f"{type(exc).__name__}: {exc}"],
-                "counts": {},
-            }
-        result["article_alias_repair_after_rerun"] = article_alias_after
-        print(
-            "🧷 [Consolidate] article-alias repair(after_rerun): "
-            f"ok={article_alias_after.get('ok')} "
-            f"counts={article_alias_after.get('counts') or {}}")
+    def _run_post_rerun_checks(round_no):
+        """Reconcile derived state and reconcile pending rows after a rerun.
+
+        Pending reconciliation is allowed to transition a COMPLETED chunk back
+        to DIRTY (for example when a completed final still misses a Decision
+        target).  It therefore cannot be treated as a read-only epilogue: the
+        caller must rescan the DB afterwards and spend another rerun round when
+        the reconcile produced work.
+        """
+        nonlocal pending_final, article_alias_after, post_pass_no
+        nonlocal article_alias_applier, pending_applier
+        post_pass_no += 1
+        if run_article_alias_repair and decision_file.exists():
+            if article_alias_applier is None:
+                from src.decision_authority_align import (
+                    apply_article_shadow_alias_repairs,
+                )
+                article_alias_applier = lambda: apply_article_shadow_alias_repairs(
+                    root, apply=True)
+            try:
+                article_alias_after = article_alias_applier()
+            except Exception as exc:  # noqa: BLE001
+                article_alias_after = {
+                    "ok": False, "errors": [f"{type(exc).__name__}: {exc}"],
+                    "counts": {},
+                }
+            result["article_alias_repair_after_rerun"] = article_alias_after
+            print(
+                "🧷 [Consolidate] article-alias repair(after_rerun): "
+                f"ok={article_alias_after.get('ok')} "
+                f"counts={article_alias_after.get('counts') or {}}")
+
+        if run_pending_reconcile and decision_file.exists():
+            if pending_applier is None:
+                from src.pending_backtrack_reconcile import (
+                    apply_pending_backtrack_reconcile,
+                )
+                pending_applier = lambda: apply_pending_backtrack_reconcile(
+                    root, workflow_db=db_file, output_dir=out_root,
+                    scheduler=scheduler, apply=True)
+            try:
+                pending_final = pending_applier()
+            except Exception as exc:  # noqa: BLE001
+                pending_final = {
+                    "ok": False, "errors": [f"{type(exc).__name__}: {exc}"],
+                    "after_counts": {}, "actions": [],
+                }
+            stage = ("after_rerun" if post_pass_no == 1
+                     else f"after_rerun_round_{round_no or post_pass_no}")
+            pending_final["stage"] = stage
+            result["pending_reconcile"].append(pending_final)
+            print(
+                f"🧾 [Consolidate] pending reconcile({stage}): "
+                f"ok={pending_final.get('ok')} "
+                f"after={pending_final.get('after_counts') or {}}")
+
+    while True:
+        rows = _work_rows()
+        reran = False
+        if rows:
+            if result["rounds"] >= rounds_cap:
+                break
+            result["rounds"] += 1
+            round_no = result["rounds"]
+            reran = True
+            by_chapter = {}
+            for chapter_id, chunk_id in rows:
+                by_chapter.setdefault(chapter_id, []).append(chunk_id)
+            print(f"🔁 [Consolidate] 第 {round_no}/{rounds_cap} 轮: "
+                  f"{len(rows)} 个待续跑 chunk, {len(by_chapter)} 章待收敛")
+            for chapter_id in sorted(by_chapter):
+                chunk_ids = by_chapter[chapter_id]
+                pre_texts = {
+                    cid: _read_final_text(chapter_id, cid) for cid in chunk_ids}
+                try:
+                    ok = bool(pipeline_factory(chapter_id).run())
+                except Exception as exc:
+                    ok = False
+                    print(f"  ⚠️ [Consolidate] 章节 {chapter_id} 重跑异常: {exc}")
+                if not ok:
+                    print(f"  ⚠️ [Consolidate] 章节 {chapter_id} 重跑未完全通过（fallback 已兜底的可能）")
+                for cid in chunk_ids:
+                    diff_records.append({
+                        "round": round_no,
+                        "chapter": chapter_id,
+                        "chunk": cid,
+                        "old": pre_texts.get(cid),
+                        "new": _read_final_text(chapter_id, cid),
+                    })
+                    result["rerun"].append(cid)
+
+        # Always run one post-pass when there was no rerun at all, preserving
+        # the historical "final outbox reconcile" even for a zero-DIRTY book.
+        if reran or not post_pass_done:
+            _run_post_rerun_checks(result["rounds"])
+            post_pass_done = True
+        else:
+            break
+
+        # The post-pass may have created DIRTY rows.  Only this fresh scan may
+        # authorize convergence or stop due to the round cap.
+        if not _work_rows():
+            break
+        if result["rounds"] >= rounds_cap:
+            break
 
     remaining_rows = _work_rows()
-    pending_final = None
-    if run_pending_reconcile and decision_file.exists():
-        if pending_applier is None:
-            from src.pending_backtrack_reconcile import (
-                apply_pending_backtrack_reconcile,
-            )
-            pending_applier = lambda: apply_pending_backtrack_reconcile(
-                root, workflow_db=db_file, output_dir=out_root,
-                scheduler=scheduler, apply=True)
-        try:
-            pending_final = pending_applier()
-        except Exception as exc:  # noqa: BLE001
-            pending_final = {
-                "ok": False, "errors": [f"{type(exc).__name__}: {exc}"],
-                "after_counts": {}, "actions": [],
-            }
-        pending_final["stage"] = "after_rerun"
-        result["pending_reconcile"].append(pending_final)
-        print(
-            "🧾 [Consolidate] pending reconcile(after_rerun): "
-            f"ok={pending_final.get('ok')} "
-            f"after={pending_final.get('after_counts') or {}}")
     pending_ok = True if pending_final is None else bool(pending_final.get("ok"))
-    article_alias_ok = not bool(
-        (result.get("article_alias_repair_after_rerun") or {}).get(
-            "blocked_candidates") or [])
+
+    # Round 169: convergence is a whole-pipeline claim, not a task-row-only
+    # claim.  A repair step that failed or requires manual review must not be
+    # silently omitted from the predicate merely because it did not leave a
+    # DIRTY row behind.  The final article-alias audit supersedes the initial
+    # one after reruns; every other enabled deterministic repair has one result.
+    latest_article_alias = (
+        result.get("article_alias_repair_after_rerun")
+        if result.get("article_alias_repair_after_rerun") is not None
+        else result.get("article_alias_repair")
+    )
+    repair_steps = {
+        "article_alias_repair": latest_article_alias,
+        "name_authority_align": result.get("name_authority_align"),
+        "confirmed_term_drift_repair": result.get("confirmed_term_drift_repair"),
+        "completed_name_repair": result.get("completed_name_repair"),
+        "term_form_contracts": result.get("term_form_contracts"),
+        "name_only_fastpath": result.get("name_only_fastpath"),
+    }
+    blocking_steps = []
+    for name, payload in repair_steps.items():
+        if isinstance(payload, dict) and payload.get("ok") is False:
+            blocking_steps.append(name)
+    result["blocking_steps"] = blocking_steps
     result["converged"] = (
-        len(remaining_rows) == 0 and pending_ok and article_alias_ok)
+        len(remaining_rows) == 0 and pending_ok and not blocking_steps)
     for chapter_id, chunk_id in remaining_rows:
         result["remaining"].setdefault(chapter_id, []).append(chunk_id)
 
@@ -6486,6 +6639,12 @@ def consolidate_dirty_chapters(
         lines.append("")
         for chapter_id in sorted(result["remaining"]):
             lines.append(f"- {chapter_id}: {', '.join(result['remaining'][chapter_id])}")
+        lines.append("")
+    if result.get("blocking_steps"):
+        lines.append("## 未通过的确定性修复步骤")
+        lines.append("")
+        for name in result["blocking_steps"]:
+            lines.append(f"- `{name}` 返回 ok=false")
         lines.append("")
     if not diff_records:
         lines.append("（本次扫描待处理=0，无重跑）")
@@ -6542,8 +6701,10 @@ def consolidate_dirty_chapters(
               f"(重跑 {len(result['rerun'])} chunk, {result['rounds']} 轮)")
     else:
         total_left = sum(len(v) for v in result["remaining"].values())
-        print(f"❌ [Consolidate] 未收敛: 仍余 {total_left} 个待处理 chunk"
-              f"（max_rounds={rounds_cap} 已用尽）")
+        print(f"❌ [Consolidate] 未收敛: 仍余 {total_left} 个待处理 chunk")
+        if result.get("blocking_steps"):
+            print("   未通过的确定性修复步骤: "
+                  + ", ".join(result["blocking_steps"]))
         for chapter_id in sorted(result["remaining"]):
             print(f"   {chapter_id}: {', '.join(result['remaining'][chapter_id])}")
     return result
@@ -6583,6 +6744,9 @@ def run_final_gate(
         的 text_content；章号复用不得把旧书 COMPLETED 当作新书已完成
     ⑯ 风格剖面新鲜度：profile 必须记录并匹配当前全书章源哈希
     ⑰ 决策源文出处：Decision DB 的 source_key 必须仍存在于当前书源中
+    ⑱ 考据注链路：剖面要求 markdown_footnote 时，reference-notes 必须留下
+       当前构建的覆盖报告；notes-normalize 后的 --verify 报告必须与最终
+       merged 哈希一致，有合格候选却一条也未落注即红
     任一为红 → ok=False（translate_book.sh 以非零退出中止 / ⛔）。
     """
     root = Path(project_root) if project_root else Path(__file__).resolve().parent.parent
@@ -7273,6 +7437,248 @@ def run_final_gate(
         stats["decision_source"] = {"error": str(_ds_exc)}
         failures.append(f"⑰ 决策源文出处核验异常: {_ds_exc}")
 
+    # ⑱ Reference Agent 的“保留并加注”必须有实际消费者。剖面要求 Markdown
+    # 脚注时，reference-notes 的覆盖报告是交付证据；不能因为润色禁止自创脚注
+    # 就让整本书静默退化成零注。
+    try:
+        _ref_profile_path = root / "input" / "book_profile.json"
+        _ref_policy = ""
+        if _ref_profile_path.exists():
+            try:
+                _ref_profile = json.loads(_ref_profile_path.read_text(encoding="utf-8"))
+                _ref_policy = str(_ref_profile.get("footnote_policy") or "").strip().lower()
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as _ref_profile_exc:
+                warnings.append(f"⑱ 剖面脚注策略读取失败: {_ref_profile_exc}")
+        _ref_report_path = out_root / "reference_note_coverage.json"
+        _ref_merged_text = None
+        try:
+            from src.book_lint import resolve_book_output_path
+            _ref_merged = Path(resolve_book_output_path(
+                project_root=str(root), output_dir=str(out_root),
+                prefer_existing=True))
+            if _ref_merged.exists():
+                _ref_merged_text = _ref_merged.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as _ref_merged_exc:
+            warnings.append(f"⑱ 成稿读取失败: {_ref_merged_exc}")
+
+        if not _ref_policy:
+            # Keep the eighteenth gate item visible even when the profile does
+            # not declare a footnote policy.  A silent omission makes an
+            # eighteen-item contract look like seventeen items in production
+            # logs and hides whether the check was skipped or accidentally
+            # disabled.
+            stats["reference_notes"] = {
+                "status": "not_required",
+                "applicable": False,
+                "policy": "missing",
+                "evidence_checked": 0,
+            }
+        elif _ref_policy != "markdown_footnote":
+            _foot_defs = re.findall(
+                r"(?m)^\[\^([^\]]+)\]:", _ref_merged_text or "")
+            stats["reference_notes"] = {
+                "status": "policy_checked",
+                "applicable": True,
+                "policy": _ref_policy,
+                "footnote_definitions": len(_foot_defs),
+                "evidence_checked": 0,
+            }
+            if _foot_defs:
+                failures.append(
+                    "⑱ 成书脚注制式与剖面策略不一致: "
+                    f"policy={_ref_policy}, markdown_definitions={len(_foot_defs)}"
+                    f"，样例={_foot_defs[:5]}")
+        else:
+            stats["reference_notes"] = {
+                "status": "missing",
+                "applicable": True,
+                "policy": _ref_policy,
+                "selected": 0,
+                "inserted": 0,
+                "existing": 0,
+                "not_found": 0,
+                "evidence_checked": 0,
+            }
+        if _ref_policy == "markdown_footnote":
+            if not _ref_report_path.exists():
+                failures.append(
+                    "⑱ 剖面要求 markdown_footnote，但缺少 "
+                    "output/reference_note_coverage.json（reference-notes 未运行）")
+            else:
+                try:
+                    _ref_report = json.loads(_ref_report_path.read_text(encoding="utf-8"))
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError) as _ref_exc:
+                    failures.append(f"⑱ reference_note_coverage.json 读取失败: {_ref_exc}")
+                    _ref_report = None
+                if _ref_report is not None:
+                    _ref_stats = _ref_report.get("stats") or {}
+                    _ref_status = str(_ref_report.get("status") or "unknown")
+                    _ref_selected = int(_ref_stats.get("selected") or 0)
+                    _ref_delivered = (int(_ref_report.get("inserted") or 0)
+                                      + int(_ref_report.get("existing") or 0))
+                    stats["reference_notes"] = {
+                        "status": _ref_status,
+                        "applicable": True,
+                        "policy": _ref_policy,
+                        "selected": _ref_selected,
+                        "inserted": int(_ref_report.get("inserted") or 0),
+                        "existing": int(_ref_report.get("existing") or 0),
+                        "not_found": int(_ref_report.get("not_found") or 0),
+                        "evidence_checked": 0,
+                    }
+                    if _ref_status in {"merged_missing", "decision_db_missing"}:
+                        failures.append(f"⑱ reference-notes 制品缺失: status={_ref_status}")
+                    elif _ref_status == "dry_run":
+                        failures.append(
+                            "⑱ reference-notes 只有 dry-run 报告；交付前必须 --apply")
+                    elif _ref_status not in {"applied", "up_to_date", "verified", "no_candidates"}:
+                        failures.append(
+                            f"⑱ reference-notes 状态不可交付: status={_ref_status}")
+                    elif _ref_status in {"applied", "up_to_date", "verified"}:
+                        _ref_after = str(_ref_report.get("merged_sha256_after") or "")
+                        if _ref_merged_text is None:
+                            failures.append(
+                                "⑱ 覆盖报告无法核对当前合并稿: 成稿不存在或不可读")
+                        else:
+                            _ref_actual = hashlib.sha256(
+                                _ref_merged_text.encode("utf-8")).hexdigest()
+                            if not _ref_after:
+                                failures.append(
+                                    "⑱ 覆盖报告缺少 merged_sha256_after，无法证明"
+                                    "它作用于当前合并稿")
+                            elif _ref_after != _ref_actual:
+                                failures.append(
+                                    "⑱ 覆盖报告哈希与当前合并稿不一致；"
+                                    "先重跑 reference-notes --apply")
+                        _ref_counts = {
+                            "existing": int(_ref_report.get("existing") or 0),
+                            "inserted": int(_ref_report.get("inserted") or 0),
+                        }
+                        _ref_evidence: list = []
+                        _ref_evidence_bad = False
+                        for _ref_kind, _ref_count in _ref_counts.items():
+                            _ref_key = f"{_ref_kind}_evidence"
+                            _ref_value = _ref_report.get(_ref_key)
+                            if _ref_count > 0 and not _ref_value:
+                                failures.append(
+                                    f"⑱ reference-notes 声称 {_ref_kind}={_ref_count}，"
+                                    f"但 {_ref_key} 未逐条记录；无法证明成稿真有其注")
+                                _ref_evidence_bad = True
+                                continue
+                            if _ref_value is None:
+                                _ref_value = []
+                            if not isinstance(_ref_value, list):
+                                failures.append(
+                                    f"⑱ {_ref_key} 不是列表，无法核验")
+                                _ref_evidence_bad = True
+                                continue
+                            if len(_ref_value) != _ref_count:
+                                failures.append(
+                                    f"⑱ {_ref_key} 条数 {len(_ref_value)} 与 "
+                                    f"{_ref_kind}={_ref_count} 不一致")
+                                _ref_evidence_bad = True
+                            _ref_evidence.extend(_ref_value)
+                        if (_ref_evidence and _ref_merged_text is not None
+                                and not _ref_evidence_bad):
+                            try:
+                                from src.reference_notes import (
+                                    verify_reference_note_evidence,
+                                )
+                            except ImportError:
+                                verify_reference_note_evidence = globals().get(
+                                    "verify_reference_note_evidence")
+                                if verify_reference_note_evidence is None:
+                                    raise
+                            _ref_ev = verify_reference_note_evidence(
+                                _ref_merged_text, _ref_evidence)
+                            stats["reference_notes"]["evidence_checked"] = int(
+                                _ref_ev.get("checked") or 0)
+                            if not _ref_ev.get("ok"):
+                                _ref_failures = _ref_ev.get("failures") or []
+                                failures.append(
+                                    f"⑱ 覆盖证据与成稿不一致: "
+                                    f"{len(_ref_failures)} 条失败；样例="
+                                    f"{_ref_failures[:5]}")
+                        if (_ref_report.get("policy")
+                                and str(_ref_report.get("policy")) != _ref_policy):
+                            failures.append(
+                                "⑱ 覆盖报告的脚注策略与当前剖面不一致: "
+                                f"report={_ref_report.get('policy')}, "
+                                f"profile={_ref_policy}")
+                        try:
+                            from src.reference_notes import (
+                                REFERENCE_NOTES_MAX_NOTES,
+                                extract_reference_note_candidates,
+                            )
+                        except ImportError:
+                            REFERENCE_NOTES_MAX_NOTES = globals().get(
+                                "REFERENCE_NOTES_MAX_NOTES", 400)
+                            extract_reference_note_candidates = globals().get(
+                                "extract_reference_note_candidates")
+                            if extract_reference_note_candidates is None:
+                                raise
+                        _reported_max_notes = _ref_stats.get("max_notes")
+                        if _reported_max_notes is not None:
+                            try:
+                                _reported_max_notes_int = int(_reported_max_notes)
+                            except (TypeError, ValueError):
+                                failures.append(
+                                    "⑱ coverage 报告 max_notes 非法: "
+                                    f"{_reported_max_notes!r}")
+                            else:
+                                if _reported_max_notes_int != REFERENCE_NOTES_MAX_NOTES:
+                                    failures.append(
+                                        "⑱ coverage 报告 max_notes 与固定契约不一致: "
+                                        f"report={_reported_max_notes_int}, "
+                                        f"contract={REFERENCE_NOTES_MAX_NOTES}")
+                        _ref_expected = extract_reference_note_candidates(
+                            root / "db" / "decision_db.sqlite",
+                            project_root=root,
+                            merged_text=_ref_merged_text or "",
+                            min_score=0,
+                            max_notes=REFERENCE_NOTES_MAX_NOTES,
+                        )
+                        _expected_candidates = _ref_expected.get("candidates") or []
+                        _expected_scope = {
+                            str(c.get("translation") or "").strip()
+                            for c in _expected_candidates
+                            if str(c.get("translation") or "").strip()
+                        }
+                        _evidence_scope = {
+                            str(item.get("translation") or "").strip()
+                            for item in _ref_evidence
+                            if isinstance(item, dict)
+                            and str(item.get("translation") or "").strip()
+                        }
+                        _missing_scope = sorted(_expected_scope - _evidence_scope)
+                        stats["reference_notes"].update({
+                            "eligible_unique": len(_expected_scope),
+                            "covered_unique": len(
+                                _expected_scope & _evidence_scope),
+                            "uncovered_unique": len(_missing_scope),
+                        })
+                        if _missing_scope:
+                            failures.append(
+                                "⑱ RETAIN_AND_ANNOTATE 全量覆盖不足: "
+                                f"eligible={len(_expected_scope)}, "
+                                f"covered={len(_expected_scope & _evidence_scope)}, "
+                                f"missing={len(_missing_scope)}；样例="
+                                f"{_missing_scope[:8]}")
+                        if int(_ref_report.get("not_found") or 0) > 0:
+                            failures.append(
+                                "⑱ reference-notes 有已判定但无法落位的候选: "
+                                f"not_found={int(_ref_report.get('not_found') or 0)}")
+                    if (_ref_status in {"applied", "up_to_date", "verified"}
+                            and _ref_selected > 0 and _ref_delivered == 0):
+                        failures.append(
+                            "⑱ Decision DB 有合格加注候选，但成稿一条也未落注")
+                    elif _ref_status == "no_candidates" and _ref_selected == 0:
+                        warnings.append(
+                            "⑱ 剖面要求 Markdown 脚注，但 reference-notes 无合格候选")
+    except Exception as _ref_exc:
+        stats["reference_notes"] = {"error": str(_ref_exc)}
+        failures.append(f"⑱ 考据注链路核验异常: {_ref_exc}")
+
     if stats["tasks"] == 0 and db_file.exists():
         failures.append("① workflow.db 无任务行（未 init？）")
 
@@ -7372,6 +7778,18 @@ def run_final_gate(
     else:
         print(f"  ⑰ 决策源文: status={_dss.get('status', '-')}, "
               f"absent={_dss.get('absent', 0)}")
+    _rns = stats.get("reference_notes") or {}
+    if _rns.get("error"):
+        print(f"  ⑱ 考据注: 异常 {_rns['error']}")
+    elif _rns.get("applicable") is False:
+        print(f"  ⑱ 考据注: 不适用 (footnote_policy={_rns.get('policy', 'missing')})")
+    elif _rns:
+        print(f"  ⑱ 考据注: status={_rns.get('status', '-')}, "
+              f"selected={_rns.get('selected', 0)}, "
+              f"inserted={_rns.get('inserted', 0)}, "
+              f"existing={_rns.get('existing', 0)}, "
+              f"not_found={_rns.get('not_found', 0)}, "
+              f"evidence_checked={_rns.get('evidence_checked', 0)}")
     for f in failures:
         print(f"  ❌ {f}")
     if result["ok"]:

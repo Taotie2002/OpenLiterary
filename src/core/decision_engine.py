@@ -12,11 +12,11 @@ import threading
 from functools import lru_cache
 from enum import IntEnum
 from pathlib import Path
-from typing import List, Optional, Tuple, Callable, Dict, Any
+from typing import List, Optional, Tuple, Callable, Dict, Any, Set
 
 from src.config import config as _config
 from src.utils.llm_adapter import robust_json_loads
-from src.utils.text_match import strip_dehyphen_marks
+from src.utils.text_match import entity_source_name_spans, strip_dehyphen_marks
 
 
 _ARTICLE_PREFIX_RE = re.compile(
@@ -773,15 +773,22 @@ def query_high_confidence_entities(conn) -> List[Tuple[str, str, str, str]]:
         f'SELECT canonical_name, source_names, variant_names, translation_strategy, {qt_col} '
         'FROM entity_registry WHERE confidence = "high" AND pending_review = 0'
     )
+    registry_rows = cursor.fetchall()
+    all_rows = conn.execute(
+        "SELECT canonical_name, source_names FROM entity_registry"
+    ).fetchall()
+    shadowed_pairs = _shadowed_hard_alias_pairs(all_rows)
     canonical_names, global_qt, entity_types, entity_sources = _variant_filter_context(conn)
     out = []
-    for canonical, src_json, var_json, strategy, qt_json in cursor.fetchall():
+    for canonical, src_json, var_json, strategy, qt_json in registry_rows:
         srcs = robust_json_loads(src_json, expected_type=list) if src_json else []
         vars_ = robust_json_loads(var_json, expected_type=list) if var_json else []
         qts = robust_json_loads(qt_json, expected_type=list) if qt_json else []
         qt_norms = {_alias_norm(x) for x in qts if isinstance(x, str)}
         hard = [sn for sn in srcs if is_proper_entity_alias(sn)
-                and _alias_norm(sn) not in qt_norms]
+                and _alias_norm(sn) not in qt_norms
+                and (_alias_norm(str(canonical or "")), _alias_norm(sn))
+                not in shadowed_pairs]
         safe_vars = filter_entity_variant_names(
             canonical, vars_, canonical_names=canonical_names,
             quarantined_names=global_qt, entity_types=entity_types,
@@ -792,7 +799,83 @@ def query_high_confidence_entities(conn) -> List[Tuple[str, str, str, str]]:
     return out
 
 
-def query_reviewable_entities(conn) -> List[Tuple[str, str]]:
+def _shadowed_hard_alias_pairs(
+    rows: List[Tuple[str, str]],
+    source_text: Optional[str] = None,
+    include_exact_duplicates: bool = True,
+) -> Set[Tuple[str, str]]:
+    """Return (canonical, alias) pairs that are unsafe as hard constraints.
+
+    An exact alias with multiple canonical owners is unconditionally ambiguous.
+    A short alias is additionally shadowed only when the current source text
+    contains it exclusively inside a longer alias owned by another canonical
+    (``Ministry`` inside ``Ministry of Peace``).  The source condition is
+    essential: a standalone ``Paul`` must remain enforceable merely because a
+    different canonical also owns ``Paul Atreides``.
+    """
+    owners: Dict[str, Set[str]] = {}
+    forms: Dict[str, Set[str]] = {}
+    for canonical, source_names_json in rows:
+        try:
+            aliases = robust_json_loads(source_names_json, expected_type=list)
+        except Exception:
+            aliases = []
+        for alias in aliases or []:
+            if not isinstance(alias, str) or not alias:
+                continue
+            alias_norm = _alias_norm(alias)
+            canonical_norm = _alias_norm(str(canonical or ""))
+            if not alias_norm or not canonical_norm:
+                continue
+            owners.setdefault(alias_norm, set()).add(canonical_norm)
+            forms.setdefault(alias_norm, set()).add(alias.strip())
+
+    shadowed: Set[Tuple[str, str]] = set()
+    for alias_norm, alias_owners in owners.items():
+        if include_exact_duplicates and len(alias_owners) > 1:
+            for canonical in alias_owners:
+                shadowed.add((canonical, alias_norm))
+
+    if not source_text:
+        return shadowed
+
+    spans_cache: Dict[str, List[Tuple[int, int]]] = {}
+
+    def _spans(alias_norm: str) -> List[Tuple[int, int]]:
+        if alias_norm not in spans_cache:
+            found: List[Tuple[int, int]] = []
+            for form in forms.get(alias_norm) or ():
+                found.extend(entity_source_name_spans(form, source_text))
+            spans_cache[alias_norm] = found
+        return spans_cache[alias_norm]
+
+    for alias_norm, alias_owners in owners.items():
+        alias_spans = _spans(alias_norm)
+        if not alias_spans:
+            continue
+        for longer_norm, longer_owners in owners.items():
+            if longer_norm == alias_norm or len(longer_norm) <= len(alias_norm):
+                continue
+            if not re.search(
+                    r"(?<![a-z0-9])" + re.escape(alias_norm)
+                    + r"(?![a-z0-9])", longer_norm):
+                continue
+            if longer_owners - alias_owners:
+                longer_spans = _spans(longer_norm)
+                if longer_spans and all(
+                    any(cs <= start and end <= ce for cs, ce in longer_spans)
+                    for start, end in alias_spans
+                ):
+                    for canonical in alias_owners:
+                        shadowed.add((canonical, alias_norm))
+    return shadowed
+
+
+def query_reviewable_entities(
+    conn,
+    source_text: Optional[str] = None,
+    for_hard_injection: bool = False,
+) -> List[Tuple[str, str]]:
     """返回所有非待核查实体 (canonical_name, source_names_json, variant_names_json)。
 
     用途：译文核查 (Pipeline._check_entity_consistency)。
@@ -806,15 +889,25 @@ def query_reviewable_entities(conn) -> List[Tuple[str, str]]:
         f'SELECT canonical_name, source_names, variant_names, {qt_col} '
         'FROM entity_registry WHERE pending_review = 0'
     )
+    registry_rows = cursor.fetchall()
+    all_rows = conn.execute(
+        "SELECT canonical_name, source_names FROM entity_registry"
+    ).fetchall()
+    shadowed_pairs = _shadowed_hard_alias_pairs(
+        all_rows, source_text=source_text,
+        include_exact_duplicates=for_hard_injection,
+    )
     canonical_names, global_qt, entity_types, entity_sources = _variant_filter_context(conn)
     out = []
-    for canonical, src_json, var_json, qt_json in cursor.fetchall():
+    for canonical, src_json, var_json, qt_json in registry_rows:
         srcs = robust_json_loads(src_json, expected_type=list) if src_json else []
         vars_ = robust_json_loads(var_json, expected_type=list) if var_json else []
         qts = robust_json_loads(qt_json, expected_type=list) if qt_json else []
         qt_norms = {_alias_norm(x) for x in qts if isinstance(x, str)}
         hard = [sn for sn in srcs if is_proper_entity_alias(sn)
-                and _alias_norm(sn) not in qt_norms]
+                and _alias_norm(sn) not in qt_norms
+                and (_alias_norm(str(canonical or "")), _alias_norm(sn))
+                not in shadowed_pairs]
         safe_vars = filter_entity_variant_names(
             canonical, vars_, canonical_names=canonical_names,
             quarantined_names=global_qt, entity_types=entity_types,
