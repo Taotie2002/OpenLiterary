@@ -7,6 +7,7 @@ import re
 import sqlite3
 from pathlib import Path
 
+import src.reference_notes as reference_notes
 from src.book_lint import normalize_notes_document
 from src.reference_notes import (
     _ref_note_now_iso,
@@ -98,6 +99,51 @@ def test_extract_keeps_editorial_identity_but_filters_meta_and_unlocatable(
     assert result["stats"]["score_role"] == "ranking_only"
 
 
+def test_extract_rejects_heading_only_and_nested_duplicate_candidates(
+        tmp_path: Path):
+    text = (
+        "# 第1章\n\n"
+        "那邪恶的国王被杀后，狗难道没有舔他的血吗？\n\n"
+        "# 甘姆\n\n正文继续。\n"
+    )
+    root = _mk_project(tmp_path, text)
+    (root / "input" / "ch01.md").write_text(
+        "The Gam appears here. wicked king was slain, the dogs, did they not "
+        "lick his blood? dogs, did they not lick his blood?\n",
+        encoding="utf-8",
+    )
+    con = sqlite3.connect(root / "db" / "decision_db.sqlite")
+    con.executemany(
+        "INSERT INTO decision_db (id, level, source_key, translation, reason) "
+        "VALUES (?, ?, ?, ?, ?)",
+        [
+            (20, 1, "The Gam", "甘姆",
+             "【来源】捕鲸船海上互访。 | 【策略】RETAIN_AND_ANNOTATE"),
+            (21, 1,
+             "wicked king was slain, the dogs, did they not lick his blood?",
+             "那邪恶的国王被杀后，狗难道没有舔他的血吗？",
+             "【来源】《列王纪上》21:19。 | 【策略】RETAIN_AND_ANNOTATE"),
+            (22, 1, "dogs, did they not lick his blood?",
+             "狗难道没有舔他的血吗？",
+             "【来源】《列王纪上》22:38。 | 【策略】RETAIN_AND_ANNOTATE"),
+        ],
+    )
+    con.commit()
+    con.close()
+
+    result = extract_reference_note_candidates(
+        root / "db" / "decision_db.sqlite",
+        project_root=root,
+        merged_text=text,
+    )
+    translations = {c["translation"] for c in result["candidates"]}
+    assert "甘姆" not in translations
+    assert "狗难道没有舔他的血吗？" not in translations
+    assert "那邪恶的国王被杀后，狗难道没有舔他的血吗？" in translations
+    assert result["skipped"]["translation_not_in_prose"] >= 1
+    assert result["skipped"]["nested_duplicate"] >= 1
+
+
 def test_materialize_inserts_once_and_is_idempotent(tmp_path: Path):
     text = "# 第1章\n\n他取出戈姆刺，听见魁萨茨·哈德拉克之名。\n"
     root = _mk_project(tmp_path, text)
@@ -166,6 +212,47 @@ def test_materialize_outputs_writes_report_and_merged_once(tmp_path: Path):
     assert (root / "output" / "translated_full.md").read_text(encoding="utf-8") == before_verify
     assert verified["merged_sha256_after"] == hashlib.sha256(
         before_verify.encode("utf-8")).hexdigest()
+
+
+def test_partial_apply_writes_all_locatable_notes(tmp_path: Path, monkeypatch):
+    text = "# 第1章\n\n他取出戈姆刺。\n"
+    root = _mk_project(tmp_path, text)
+    candidates = [
+        {
+            "source": "gom jabbar",
+            "translation": "戈姆刺",
+            "note": "贝尼·杰瑟里特用于测试本能的神经毒针。",
+            "score": 5,
+            "decision_id": 1,
+            "entity_types": ["object"],
+        },
+        {
+            "source": "missing phrase",
+            "translation": "成稿中不存在的译名",
+            "note": "这条候选无法在正文中定位。",
+            "score": 1,
+            "decision_id": 2,
+            "entity_types": [],
+        },
+    ]
+    monkeypatch.setattr(
+        reference_notes,
+        "extract_reference_note_candidates",
+        lambda *args, **kwargs: {
+            "candidates": candidates,
+            "stats": {"selected": 2, "decision_rows": 2},
+            "skipped": {},
+        },
+    )
+
+    result = reference_notes.materialize_reference_notes_outputs(
+        project_root=root, output_dir=root / "output", apply=True)
+    assert result["status"] == "partial"
+    assert result["inserted"] == 1
+    assert result["not_found"] == 1
+    merged = (root / "output" / "translated_full.md").read_text(encoding="utf-8")
+    assert "戈姆刺[^ref-0001]" in merged
+    assert re.search(r"(?m)^\[\^ref-0001\]: 贝尼·杰瑟里特", merged)
 
 
 def test_existing_note_for_same_term_is_not_duplicated(tmp_path: Path):

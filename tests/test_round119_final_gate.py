@@ -135,7 +135,19 @@ def test_gate_green(tmp_path, capsys):
     assert res["stats"]["qa_fallbacks"] == 0
     assert res["stats"]["audit_coverage"] == 99.9
     assert res["stats"]["calibrated_ratio"] == 1.0
+    assert res["stats"]["book_surface"]["applicable"] is False
     assert "gate 全绿" in capsys.readouterr().out
+
+
+def test_gate_book_surface_required_missing_report_red(tmp_path, monkeypatch):
+    _mk_project(tmp_path,
+                tasks=[("ch01_chunk000", "ch01", "COMPLETED")],
+                finals=[("ch01", "ch01_chunk000", _CLEAN)])
+    monkeypatch.setenv("SAGATRANS_REQUIRE_BOOK_SURFACE", "1")
+    res = run_final_gate(project_root=str(tmp_path))
+    assert res["ok"] is False
+    assert res["stats"]["book_surface"]["applicable"] is True
+    assert any("⑲" in item and "报告缺失" in item for item in res["failures"])
 
 
 def test_gate_uncalibrated_backend_red(tmp_path):

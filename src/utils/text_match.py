@@ -222,3 +222,67 @@ def compute_cjk_ratio(text: str) -> float:
     ratio = cjk_count / len(stripped)
     _cjk_ratio_cache_put(text, ratio)
     return ratio
+
+
+_GLOSSARY_TOKEN_RE = re.compile(r"^[A-Za-z][A-Za-z'’\-]*$")
+
+
+def is_non_cjk_glossary_list(text: str, *, min_lines: int = 4) -> bool:
+    """Return True for compact ``word  Language.`` lexical lists.
+
+    Some source chunks are inherently non-CJK: for example Melville's
+    etymology list maps ``Wal Dutch.`` / ``Hwal Swedish.`` and must retain the
+    Latin headwords in the Chinese translation.  Applying the ordinary
+    prose-CJK ratio to such a chunk creates an impossible quality gate.
+    """
+    if not text or compute_cjk_ratio(text) > 0.02:
+        return False
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) < max(4, int(min_lines)):
+        return False
+    matched = 0
+    for line in lines:
+        words = line.rstrip("。.!?;；").split()
+        if not 2 <= len(words) <= 5:
+            continue
+        if not all(_GLOSSARY_TOKEN_RE.match(word) for word in words):
+            continue
+        if not words[-1][:1].isupper():
+            continue
+        matched += 1
+    return matched / len(lines) >= 0.8
+
+
+def low_cjk_glossary_translation_ok(
+    source_text: str,
+    raw_text: str,
+    threshold: float,
+) -> bool:
+    """Validate a low-CJK translation of a non-CJK glossary source.
+
+    The exemption is deliberately narrow: the source must match the lexical
+    list shape, the translation must still carry a meaningful CJK mass (at
+    least two Han characters per source line), and its CJK ratio must not drop
+    below 40% of the normal prose threshold.  Returning the English source
+    unchanged therefore still fails.
+    """
+    if not raw_text or threshold <= 0:
+        return False
+    if not is_non_cjk_glossary_list(source_text):
+        return False
+    lines = [line.strip() for line in source_text.splitlines() if line.strip()]
+    raw_cjk = compute_cjk_ratio(raw_text)
+    if raw_cjk < float(threshold) * 0.4:
+        return False
+    stripped = re.sub(r"\s+", "", raw_text)
+    cjk_chars = raw_cjk * len(stripped)
+    return cjk_chars >= max(8, len(lines) * 2)
+
+
+def raw_cjk_gate_passes(source_text: str, raw_text: str, threshold: float) -> bool:
+    """Apply the raw-translation CJK gate with the glossary exemption."""
+    if threshold <= 0:
+        return True
+    if compute_cjk_ratio(raw_text or "") >= threshold:
+        return True
+    return low_cjk_glossary_translation_ok(source_text, raw_text, threshold)

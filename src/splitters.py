@@ -115,12 +115,13 @@ def _normalize_scores(scores: Optional[dict]) -> dict:
     return normalized
 
 
-# T1：块级提取口径。主路径 = p/标题/pre；blockquote/li/dl(dd/dt)/table(tr)
+# T1：块级提取口径。主路径 = p/标题/pre；blockquote/li/dl(dd/dt)/tr
 # 以及引用出处 cite 仅在「无主路径后代」时兜底提取（此前这些容器内容被
-# 静默丢弃）。Moby Dick 的 Extracts 章把出处放在 blockquote > cite，且
-# cite 不含 p，旧逻辑会整段丢掉出处。
+# 静默丢弃）。表格不整体兜底：必须按 tr 保留行边界，否则目录行会被
+# get_text(' ') 压成一行，前端目录裁剪失效。Moby Dick 的 Extracts 章把
+# 出处放在 blockquote > cite，且 cite 不含 p，旧逻辑会整段丢掉出处。
 _PRIMARY_BLOCK_TAGS = ['p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'pre']
-_FALLBACK_BLOCK_TAGS = ['blockquote', 'li', 'dd', 'dt', 'tr', 'table', 'cite']
+_FALLBACK_BLOCK_TAGS = ['blockquote', 'li', 'dd', 'dt', 'tr', 'caption', 'cite']
 
 # T-L1（Round 119）：韵文元素识别。三类来源：
 #   1. class 命中 poem/stanza/verse/song/lyric/epigraph（显式标注）；
@@ -185,16 +186,16 @@ def _block_element_text(el) -> str:
 
 
 def _fallback_already_represented(el) -> bool:
-    """兜底元素是否已被祖先块覆盖，避免 inline cite 等重复提取。"""
+    """兜底元素是否已被主路径祖先覆盖，避免 inline cite 等重复提取。
+
+    Fallback-to-fallback ownership is handled by ``_extract_block_text`` via
+    the selected fallback roots.  Looking for *any* fallback descendant here
+    was a dead condition: ``parent.find(_FALLBACK_BLOCK_TAGS)`` always matched
+    ``el`` itself while walking one of its descendants.
+    """
     parent = el.parent
     while parent is not None:
         if parent.name in _PRIMARY_BLOCK_TAGS:
-            return True
-        # 祖先兜底块只有在自己没有更内层块时才会被单独提取；否则它会被
-        # 跳过，当前元素仍需按文档顺序自行提取。
-        if (parent.name in _FALLBACK_BLOCK_TAGS
-                and not parent.find(_PRIMARY_BLOCK_TAGS)
-                and not parent.find(_FALLBACK_BLOCK_TAGS)):
             return True
         parent = parent.parent
     return False
@@ -211,14 +212,23 @@ def _extract_block_text(root, verse_out: Optional[list] = None) -> str:
     if not primary:
         return root.get_text('\n')
     parts = []
+    selected_fallback_ids = set()
     for el in root.find_all(_PRIMARY_BLOCK_TAGS + _FALLBACK_BLOCK_TAGS):
         if el.name in _FALLBACK_BLOCK_TAGS:
             if _fallback_already_represented(el):
                 continue
-            # 兜底仅取「主路径不可见」的元素：含主块级后代（已被主路径提取）
-            # 或含更内层兜底元素（避免重复提取）时跳过
-            if el.find(_PRIMARY_BLOCK_TAGS) or el.find(_FALLBACK_BLOCK_TAGS):
+            # A selected fallback container owns its whole subtree.  This is
+            # essential for ``blockquote>bare text + cite`` and ``li>text +
+            # cite``: skipping the outer container because it contains cite
+            # silently dropped the quotation body and left only the citation.
+            if any(id(parent) in selected_fallback_ids for parent in el.parents):
                 continue
+            # Containers with primary descendants are interleaved blocks; the
+            # primary descendants (and any fallback siblings such as cite) are
+            # emitted independently in document order.
+            if el.find(_PRIMARY_BLOCK_TAGS):
+                continue
+            selected_fallback_ids.add(id(el))
         t = _block_element_text(el)
         if t:
             parts.append(t)
@@ -655,11 +665,16 @@ def run_conversion_audit(
     output_path,
     threshold: float = _AUDIT_COVERAGE_THRESHOLD,
     chapter_structure: Optional[dict] = None,
+    excluded_chapters: Optional[list] = None,
 ) -> dict:
     """转换完整性审计：oracle token 多重集 vs md 产出 token 多重集。
 
     返回 {"ok", "overall", "chapter_results", "missing_spans", "report_path"}。
     低于阈值（或单章低于下限）→ ok=False；报告文件始终写出（可审计）。
+
+    ``excluded_chapters`` 是 input_prep 依据显式 skip_titles 移入 _skip/
+    的非正文章节。它们不参与覆盖率分母，否则“有意排除的目录页”会被
+    单章下限误判为转换丢失；报告仍记录其标识和 oracle token 数。
     """
     from collections import Counter
     from datetime import datetime
@@ -670,7 +685,16 @@ def run_conversion_audit(
     total_missing = 0
     total_whitelisted = 0
 
+    excluded_ids = {str(cid) for cid in (excluded_chapters or []) if str(cid)}
+    excluded_stats: list = []
     for ch_id, md in chapters:
+        if ch_id in excluded_ids:
+            tokens = sum(
+                len(_AUDIT_TOKEN_RE.findall(_epub_oracle_text(html)))
+                for html in (chapter_sources.get(ch_id, []) or [])
+            )
+            excluded_stats.append({"chapter": ch_id, "oracle_tokens": tokens})
+            continue
         srcs = chapter_sources.get(ch_id, [])
         oracle_counter: Counter = Counter()
         token_stream: list = []
@@ -811,6 +835,13 @@ def run_conversion_audit(
         report.append('')
         for d in skipped_docs:
             report.append(f"- {d.get('id', '?')} ({d.get('chars', 0)} chars)")
+    if excluded_stats:
+        report.append('')
+        report.append('## 按 input_prep 排除的非正文章节（不计入审计）')
+        report.append('')
+        for item in excluded_stats:
+            report.append(
+                f"- {item['chapter']}（oracle tokens={item['oracle_tokens']}）")
 
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1129,7 +1160,8 @@ class EpubSplitter:
     def _apply_input_prep(self):
         """input_prep：文本伪影修复 + 非正文标记（写盘时入 skip_dir，不参与翻译）。
 
-        被排除章节仍保留在 self.chapters（完整性审计口径不变）。
+        被排除章节仍保留在 self.chapters 以便写出跳过证据，但会按显式
+        skip_titles 从转换覆盖率分母中剔除，并在审计报告中逐项留痕。
         """
         cfg = _input_prep_cfg()
         if not cfg or cfg.get("enabled", True) is False:
@@ -1173,6 +1205,7 @@ class EpubSplitter:
                 self._chapter_sources, self.chapters, self._skipped_docs,
                 self.output_dir / "_conversion_audit.md",
                 chapter_structure=self.chapter_structure,
+                excluded_chapters=sorted(self._excluded_ids),
             )
             if self.audit_result["ok"]:
                 _splitter_log_ok(

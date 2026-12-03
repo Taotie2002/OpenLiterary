@@ -325,12 +325,20 @@ class TestIntegratedScriptSync:
         # 读源码, 数 _save_intermediate(chunk_id, "final", ...) 直接调用
         import inspect
         source = inspect.getsource(t.TranslationPipeline)
-        # 数 _save_final_with_sanity 调用 (含闸门方法自己的 4 个内部调用)
+        method_source = inspect.getsource(
+            t.TranslationPipeline._save_final_with_sanity)
+        # 数 _save_final_with_sanity 调用
         sanity_calls = source.count("self._save_final_with_sanity(")
-        # 数 _save_intermediate(chunk_id, "final", ...) 直接调用 (应该只在 _save_final_with_sanity 内部 4 处)
-        direct_calls = source.count('self._save_intermediate(chunk_id, "final", ')
-        # direct_calls 应 == 4 (闸门方法内部)
-        assert direct_calls == 4, f"expected 4 internal direct calls, got {direct_calls}"
+        # 直接写入 final 只能存在于闸门方法内部；数量可随合法分支增加，不能
+        # 用写死常量绑定实现细节。
+        direct_marker = 'self._save_intermediate(chunk_id, "final", '
+        method_direct_calls = method_source.count(direct_marker)
+        outside_source = source.replace(method_source, "", 1)
+        outside_direct_calls = outside_source.count(direct_marker)
+        assert method_direct_calls >= 4, (
+            f"expected >=4 internal direct calls, got {method_direct_calls}")
+        assert outside_direct_calls == 0, (
+            f"final writes bypass sanity gate: {outside_direct_calls}")
         # sanity_calls 应 >= 4 (闸门内 0 + 外部迁移 9 处) — 实际是 1 def + 9 calls + 内部 0 = 10
         # 但 def 也算一个, 所以是 10
         assert sanity_calls >= 9, f"expected >=9 _save_final_with_sanity references, got {sanity_calls}"

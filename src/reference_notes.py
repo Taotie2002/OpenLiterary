@@ -269,6 +269,7 @@ def _candidate_eligible(
     person_canonicals: set,
     source_norm: str,
     merged_norm: str,
+    merged_prose_norm: str,
     min_score: int,
 ) -> Tuple[Optional[Dict[str, Any]], str]:
     """Return a mechanically deliverable annotation decision.
@@ -296,6 +297,13 @@ def _candidate_eligible(
         return None, "source_absent"
     if t not in merged_norm:
         return None, "translation_absent"
+    if t not in merged_prose_norm:
+        # Headings and glossary lines intentionally cannot carry prose
+        # footnotes.  Treating them as eligible guarantees ``not_found`` later
+        # and, before the delivery fix below, prevented every other valid note
+        # from being written because one unplaceable candidate made the whole
+        # apply pass ``partial``.
+        return None, "translation_not_in_prose"
     if _META_RE.search(note):
         return None, "meta_note"
     if re.match(r"^(?:o|oh|ah)\b(?!['’ʼ]\w)", source, re.IGNORECASE):
@@ -343,6 +351,14 @@ def extract_reference_note_candidates(
     )
     merged_for_match = _REF_NOTE_MD_REF_RE.sub(" ", merged_for_match)
     merged_norm = _normalize_text(merged_for_match)
+    prose_lines = [
+        line for line in merged_for_match.splitlines()
+        if line.strip()
+        and not line.lstrip().startswith("#")
+        and not re.match(
+            r"^\s*(?:[-*+]\s+)?\*\*[^*\n]{1,90}\*\*\s*[：:]", line)
+    ]
+    merged_prose_norm = _normalize_text("\n".join(prose_lines))
     con = _connect_reference_decision_db_readonly(db_path)
     try:
         columns = {
@@ -387,6 +403,7 @@ def extract_reference_note_candidates(
             person_canonicals=person_canonicals,
             source_norm=source_norm,
             merged_norm=merged_norm,
+            merged_prose_norm=merged_prose_norm,
             min_score=min_score,
         )
         skipped[why] += 1
@@ -409,8 +426,27 @@ def extract_reference_note_candidates(
         ))
     unique.sort(key=lambda c: (-len(c["translation"]), -int(c["score"]),
                                int(c["decision_id"] or 0)))
-    selected = unique[:max(0, int(max_notes))]
-    skipped["over_limit"] = max(0, len(unique) - len(selected))
+    # Longest-first selection prevents a shorter substring candidate from
+    # stealing the single prose occurrence owned by a more complete quote.
+    # Both source and translation must be nested before suppressing a row;
+    # unrelated concepts that merely share a short target remain eligible.
+    deduped: List[Dict[str, Any]] = []
+    kept_keys: List[Tuple[str, str]] = []
+    for cand in unique:
+        source_key = _normalize_text(cand["source"])
+        translation_key = _normalize_text(cand["translation"])
+        nested = any(
+            translation_key in kept_translation
+            and source_key in kept_source
+            for kept_source, kept_translation in kept_keys
+        )
+        if nested:
+            skipped["nested_duplicate"] += 1
+            continue
+        deduped.append(cand)
+        kept_keys.append((source_key, translation_key))
+    selected = deduped[:max(0, int(max_notes))]
+    skipped["over_limit"] = max(0, len(deduped) - len(selected))
     stats = {
         "decision_rows": len(rows),
         "retain_and_annotate_rows": retain_rows,
@@ -1088,12 +1124,17 @@ def materialize_reference_notes_outputs(
                     else "coverage_incomplete"
                 )
             else:
+                if apply and result.get("changed"):
+                    # A few unplaceable candidates must not suppress delivery
+                    # of every note that was located successfully.  The
+                    # remaining ``partial`` status keeps the gate fail-closed,
+                    # while the merged manuscript contains all valid inserts.
+                    _ref_note_atomic_write_text(merged_path, result["text"])
                 if not_found > 0:
                     report["status"] = "partial"
                 elif not result.get("changed"):
                     report["status"] = "up_to_date"
                 elif apply:
-                    _ref_note_atomic_write_text(merged_path, result["text"])
                     report["status"] = "applied"
                 else:
                     report["status"] = "dry_run"

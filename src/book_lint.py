@@ -759,6 +759,23 @@ def chapter_heading(project_root, chapter_id: str, style: str = None) -> str:
             cfg = _book_style_config()
         requested_style = str(cfg.get("chapter_titles", "auto"))
 
+    # The title contract is the authoritative source once produced.  A absent
+    # contract keeps backward compatibility for old projects; a stale contract
+    # never leaks old titles into a new build.
+    try:
+        from src.book_surface import heading_from_contract, load_title_contract
+        contract = load_title_contract(root)
+        if contract:
+            contract_heading = heading_from_contract(root, chapter_id, requested_style)
+            if contract_heading:
+                return contract_heading
+            if os.environ.get("SAGATRANS_REQUIRE_BOOK_SURFACE") == "1":
+                raise RuntimeError(
+                    f"title_contract 过期或缺少章节 {chapter_id}；"
+                    "请先运行 title-contract --apply")
+    except ImportError:
+        pass
+
     def _base_heading(cid: str) -> str:
         orig = ""
         md = root / "input" / f"{cid}.md"

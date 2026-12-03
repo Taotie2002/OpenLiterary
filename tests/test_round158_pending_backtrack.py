@@ -704,6 +704,51 @@ def test_decision_target_noncanonical_variant_is_blocked(tmp_path: Path):
     assert entry["reason"] == "decision_target_noncanonical_variant"
 
 
+def test_bare_possessive_closes_when_registered_name_core_is_present(tmp_path: Path):
+    root = _fixture(tmp_path)
+    wf = sqlite3.connect(str(root / "db" / "workflow.db"))
+    try:
+        wf.execute(
+            "INSERT INTO chunk_tasks (chunk_id, chapter_id, text_content, "
+            "state, backtrack_rounds) VALUES "
+            "('ch01_chunk004', 'ch01', 'Ahab’s boat waited.', 'COMPLETED', 0)"
+        )
+        wf.commit()
+    finally:
+        wf.close()
+    db = sqlite3.connect(str(root / "db" / "decision_db.sqlite"))
+    try:
+        db.execute(
+            "INSERT INTO decision_db (id, level, source_key, translation, "
+            "updated_at, locked) VALUES (4, 1, 'Ahab’s', '亚哈的', "
+            "'2026-11-16 12:00:00', 0)"
+        )
+        db.execute(
+            "INSERT INTO entity_registry (canonical_name, source_names, "
+            "confidence, pending_review) VALUES "
+            "('亚哈船长', ?, 'high', 0)",
+            (json.dumps(["Ahab"], ensure_ascii=False),),
+        )
+        db.execute(
+            "INSERT INTO pending_backtrack (chunk_id, decision_id, source_key, "
+            "queue_rounds, created_at, updated_at) VALUES "
+            "('ch01_chunk004', 4, 'Ahab’s', 1, "
+            "'2026-11-16 12:00:00', '2026-11-16 12:00:00')"
+        )
+        db.commit()
+    finally:
+        db.close()
+    _write_final(root, "ch01_chunk004", "亚哈船长的船等待着。")
+
+    result = classify_pending_snapshot(load_pending_context(root))
+    entry = next(e for e in result["entries"]
+                 if e["chunk_id"] == "ch01_chunk004")
+
+    assert entry["status"] == "satisfied"
+    assert entry["reason"] == "possessive_proper_core_present"
+    assert entry["matched_term_form"] == "亚哈船长"
+
+
 def test_pending_audit_writes_reports_without_mutating_db(tmp_path: Path):
     root = _fixture(tmp_path)
     db = root / "db" / "decision_db.sqlite"

@@ -303,3 +303,10 @@ def test_shell_merge_gate_blocks_every_non_completed_state():
     assert '("COMPLETED",)' in gate
     assert "非 COMPLETED" in gate
     assert "PERMANENTLY_FAILED" in gate or "gate_dist" in gate
+
+
+def test_shell_merge_uses_natural_chapter_order():
+    script = (ROOT / "scripts" / "translate_book.sh").read_text(encoding="utf-8")
+    merge = script[script.index("merge_output()"):script.index("# 残缺校验")]
+    assert "sort -V" in merge
+    assert 'for ch_file in "$PROJECT_ROOT/$CHAPTERS_DIR"/ch*.md' not in merge

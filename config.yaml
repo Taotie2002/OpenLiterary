@@ -80,6 +80,13 @@ task_routing:
       temperature: 0.1
       max_tokens: 30000
 
+  title_translation:           # 书名页/章节标题批量译化；短任务，不启用思考
+    model: literal_translator
+    effort: "none"
+    params_override:
+      temperature: 0.1
+      max_tokens: 12000
+
   literal_translation:         # 普通直译；困难片段会被 difficulty_routing 接管
     model: literal_translator
     effort: "none"

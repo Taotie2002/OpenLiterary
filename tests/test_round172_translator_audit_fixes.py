@@ -99,6 +99,20 @@ def test_api_host_and_ledger_do_not_leak_url_credentials(tmp_path, monkeypatch):
     assert "secret" not in json.dumps(rows[-1], ensure_ascii=False)
 
 
+def test_limiter_key_keeps_nondefault_port_without_credentials():
+    from src.utils.llm_adapter import OpenAICompatibleAdapter
+
+    adapter = OpenAICompatibleAdapter(
+        api_base="http://127.0.0.1:8000/v1", api_key="test",
+        max_retries=1, retry_delay=0, request_timeout=5,
+    )
+    assert adapter._get_limiter_key(
+        "http://127.0.0.1:8000/v1") == "127.0.0.1:8000"
+    assert adapter._get_limiter_key(
+        "https://user:secret@api.example.com:8443/v1"
+    ) == "api.example.com:8443"
+
+
 def test_monolith_import_raises_config_error_instead_of_system_exit(tmp_path):
     probe = r'''
 import importlib.util, sys

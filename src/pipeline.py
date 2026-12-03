@@ -54,6 +54,7 @@ from src.utils.text_match import (
     case_insensitive_find,
     compute_cjk_ratio,
     extract_reject_categories,
+    raw_cjk_gate_passes,
     reset_cjk_ratio_cache,
 )
 from src.rescue import (
@@ -630,6 +631,38 @@ class TranslationPipeline:
             primary_metadata = dict((data or {}).get("metadata", {}) or {})
 
         primary_cjk = compute_cjk_ratio(primary_text)
+
+        source_text = ""
+        try:
+            _task = self.scheduler.get_task(chunk_id)
+            if isinstance(_task, dict):
+                source_text = str(_task.get("text_content") or "")
+        except (AttributeError, TypeError, RuntimeError):
+            source_text = ""
+
+        # A lexical glossary can never satisfy the prose CJK threshold: its
+        # faithful translation must retain Latin headwords alongside Chinese
+        # language labels (ch03_chunk001: 0.245).  Use the same narrow,
+        # source-aware exemption as the raw gate; ordinary English prose still
+        # fails because the source must match the glossary-list shape.
+        if primary_cjk < cjk_threshold and raw_cjk_gate_passes(
+                source_text, primary_text, cjk_threshold):
+            merged = {
+                "text": primary_text,
+                "metadata": {
+                    **primary_metadata,
+                    "cjk_ratio": round(primary_cjk, 3),
+                    "cjk_gate_exemption": "non_cjk_glossary",
+                    "sanity_threshold": cjk_threshold,
+                },
+            }
+            self._save_intermediate(chunk_id, "final", merged)
+            print(
+                f"ℹ️ [Pipeline] {chunk_id} CJK sanity={primary_cjk:.3f} < "
+                f"{cjk_threshold:.3f}，但源文为非中文词表且译文含足量中文标签，"
+                f"按词表例外放行"
+            )
+            return merged
 
         # primary 已合规 → 直接保存, 仅追加 cjk_ratio 元数据
         if primary_cjk >= cjk_threshold:
@@ -4204,7 +4237,8 @@ class TranslationPipeline:
                 self._llm_call_counter["literal_translation"] += 1  # Round 13
                 # Round 96 P2: 检查 raw_text 是否真的是中文 (LLM 偶发返回英文源文)
                 raw_cjk = compute_cjk_ratio(raw_text) if raw_text else 0.0
-                if raw_cjk_threshold > 0 and raw_cjk < raw_cjk_threshold:
+                if not raw_cjk_gate_passes(
+                        source_text, raw_text, raw_cjk_threshold):
                     print(
                         f"⚠️ [Pipeline] {chunk_id} raw 翻译 CJK={raw_cjk:.3f} < "
                         f"{raw_cjk_threshold:.3f} (LLM 返回英文?), FAILED 重试"
@@ -4224,6 +4258,14 @@ class TranslationPipeline:
                         ),
                     )
                     continue  # 不进 success_ids
+                if raw_cjk_threshold > 0 and raw_cjk < raw_cjk_threshold:
+                    # Non-CJK glossary sources cannot satisfy prose ratio.
+                    # The narrow gate above still requires real Han output.
+                    print(
+                        f"ℹ️ [Pipeline] {chunk_id} raw CJK={raw_cjk:.3f} < "
+                        f"{raw_cjk_threshold:.3f}，但源文为非中文词表且译文含"
+                        f"足量中文标签，按词表例外放行"
+                    )
                 self._save_intermediate(chunk_id, "raw", raw_text)
                 success_ids.append(chunk_id)
             except Exception as e:
@@ -6767,6 +6809,9 @@ def run_final_gate(
     ⑱ 考据注链路：剖面要求 markdown_footnote 时，reference-notes 必须留下
        当前构建的覆盖报告；notes-normalize 后的 --verify 报告必须与最终
        merged 哈希一致，有合格候选却一条也未落注即红
+    ⑲ 成书表层：标题契约、脚注锚点、内联注制式、专名表面变体与源术语表
+       必须有当前 merged/title-contract/source-glossary 哈希绑定的审计证据；
+       阻断项、过期证据或 stale 标题契约任一出现即红（生产脚本强制启用）
     任一为红 → ok=False（translate_book.sh 以非零退出中止 / ⛔）。
     """
     root = Path(project_root) if project_root else Path(__file__).resolve().parent.parent
@@ -7700,6 +7745,34 @@ def run_final_gate(
         stats["reference_notes"] = {"error": str(_ref_exc)}
         failures.append(f"⑱ 考据注链路核验异常: {_ref_exc}")
 
+    # ⑲ 成书表层是 chunk 质量之外的另一条交付契约。 标题契约、脚注锚点、
+    # 内联注制式、专名表面变体和源书术语表必须由一条绑定当前字节的证据链
+    # 证明。 旧 fixture 没有该契约时保持 not_applicable；生产脚本显式设置
+    # SAGATRANS_REQUIRE_BOOK_SURFACE=1，因此正式交付不可能跳过这一项。
+    _surface_required = os.environ.get("SAGATRANS_REQUIRE_BOOK_SURFACE") == "1"
+    _surface_contract = root / "input" / "title_contract.json"
+    _surface_report = out_root / "book_surface_audit.json"
+    if not (_surface_required or _surface_contract.exists() or _surface_report.exists()):
+        stats["book_surface"] = {
+            "applicable": False,
+            "reason": "no title contract or audit report",
+        }
+    else:
+        try:
+            from src.book_surface import verify_book_surface_report
+            _surface = verify_book_surface_report(
+                root, output_dir=out_root, report_path=_surface_report)
+            _surface_stats = _surface.get("stats") or {}
+            stats["book_surface"] = {
+                "applicable": True,
+                "required": _surface_required,
+                **(_surface_stats if isinstance(_surface_stats, dict) else {}),
+            }
+            failures.extend(_surface.get("failures") or [])
+        except Exception as _surface_exc:
+            stats["book_surface"] = {"error": str(_surface_exc), "applicable": True}
+            failures.append(f"⑲ 成书表层核验异常: {_surface_exc}")
+
     if stats["tasks"] == 0 and db_file.exists():
         failures.append("① workflow.db 无任务行（未 init？）")
 
@@ -7811,6 +7884,18 @@ def run_final_gate(
               f"existing={_rns.get('existing', 0)}, "
               f"not_found={_rns.get('not_found', 0)}, "
               f"evidence_checked={_rns.get('evidence_checked', 0)}")
+    _bss = stats.get("book_surface") or {}
+    if _bss.get("error"):
+        print(f"  ⑲ 成书表层: 异常 {_bss['error']}")
+    elif _bss.get("applicable") is False:
+        print(f"  ⑲ 成书表层: 不适用 ({_bss.get('reason') or 'no contract'})")
+    else:
+        _bss_surface = _bss.get("surface_stats") or {}
+        print(f"  ⑲ 成书表层: status={_bss.get('status', '-')}, "
+              f"blocking={_bss.get('blocking', 0)}, "
+              f"warnings={_bss.get('warnings', 0)}, "
+              f"headings={(_bss_surface.get('headings') or {}).get('h1', 0)}, "
+              f"footnotes={(_bss_surface.get('footnotes') or {}).get('definitions', 0)}")
     for f in failures:
         print(f"  ❌ {f}")
     if result["ok"]:

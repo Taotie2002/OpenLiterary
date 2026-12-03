@@ -158,8 +158,11 @@ class TestProofreadWiring:
         shell = (ROOT / "scripts" / "translate_book.sh").read_text(encoding="utf-8")
         normalize_at = shell.index("notes-normalize --apply")
         proofread_at = shell.index("translator_agent proofread --apply")
+        surface_at = shell.index("translator_agent book-surface-repair --apply")
+        reverify_at = shell.index(
+            "复核表层收口后的考据注覆盖 (reference-notes --verify)")
         qa_at = shell.index("translator_agent qa-report")
-        assert normalize_at < proofread_at < qa_at
+        assert normalize_at < proofread_at < surface_at < reverify_at < qa_at
 
     def test_integrated_snapshot_exposes_proofread(self):
         text = (ROOT / "src" / "translator_agent.py").read_text(encoding="utf-8")

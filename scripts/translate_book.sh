@@ -803,6 +803,27 @@ ensure_book_profile() {
     return 0
 }
 
+prepare_book_surface_contracts() {
+    if [[ "$DRY_RUN" == "true" ]]; then
+        log_info "Dry-run: 跳过标题契约 / 源术语表生成"
+        return 0
+    fi
+    log_info "生成章节标题契约 (title-contract --apply --translate)..."
+    if ! run_cmd "$PYTHON" -m src.translator_agent title-contract --apply --translate; then
+        log_err "标题契约生成失败：正文标题仍未完全汉化；为避免交付英文标题，终止"
+        exit 1
+    fi
+    log_info "提取源书权威术语表 (source-glossary --apply)..."
+    if ! run_cmd "$PYTHON" -m src.translator_agent source-glossary --apply; then
+        log_err "源术语表提取命令失败"
+        exit 1
+    fi
+    # 生产交付必须启用表层终检。旧项目/测试 fixture 未设置此变量时，gate ⑲
+    # 保持 not_applicable；一键脚本则明确进入 fail-closed 模式。
+    export SAGATRANS_REQUIRE_BOOK_SURFACE=1
+    log_ok "成书表层契约已就绪（title_contract.json / source_glossary.json）"
+}
+
 rebuild_story_graph() {
     if [[ "$DRY_RUN" == "true" ]]; then
         log_info "Dry-run: 跳过 story-graph 重建"
@@ -848,9 +869,14 @@ merge_output() {
     echo "" >> "$qa_report_file"
     export QA_REPORT_FILE="$qa_report_file"
 
-    # 按章节顺序合并 final.json
-    for ch_file in "$PROJECT_ROOT/$CHAPTERS_DIR"/ch*.md; do
-        [[ -f "$ch_file" ]] || continue
+    # 按章节号自然序合并 final.json。直接展开 shell glob 会得到
+    # ch100→ch109→ch11 的字典序，143 章成书从 ch11 起整段错位。
+    local chapter_files=()
+    mapfile -t chapter_files < <(
+        find "$PROJECT_ROOT/$CHAPTERS_DIR" -maxdepth 1 -type f \
+            -name 'ch*.md' -print | sort -V
+    )
+    for ch_file in "${chapter_files[@]}"; do
         local ch_id=$(basename "$ch_file" .md)
         total_chapters=$((total_chapters + 1))
         # 找出该章节的所有 final.json（每个 chunk 一个）
@@ -1191,6 +1217,7 @@ main() {
 
     if [[ "$MERGE_ONLY" == "true" ]]; then
         log_info "仅合并模式（--merge-only）：跳过切分/翻译，直接合并现有 final.json"
+        prepare_book_surface_contracts
     else
         # 1. EPUB 转换
         local chapter_files=()
@@ -1206,6 +1233,11 @@ main() {
 
         # 1.5 Round 117/131: 动态风格剖面；缺 v2 时自动全书深读，失败 fail-open。
         ensure_book_profile
+
+        # 1.6 成书表层契约必须先于 merge 建立：merge 的 chapter_heading()
+        # 以 title_contract.json 为唯一标题权威；新增 EPUB 术语表则用于
+        # 交付前确认权威中文译名确实落入成稿。
+        prepare_book_surface_contracts
 
         # 2. 并行翻译所有章节
         if ! run_all_chapters "${chapter_files[@]}"; then
@@ -1241,7 +1273,7 @@ main() {
             if [[ "$ALLOW_INCOMPLETE" == "true" ]]; then
                 log_warn "consolidate 未收敛（--allow-incomplete 放行，仍将合并）"
             else
-                log_err "consolidate 未收敛：存在 DIRTY chunk 未重跑，禁止合并（--allow-incomplete 可强放行）"
+                log_err "consolidate 未收敛：仍有未完成任务或待核销决策（DIRTY/FAILED/PERMANENTLY_FAILED），禁止合并（--allow-incomplete 可强放行）"
                 exit 1
             fi
         fi
@@ -1407,12 +1439,35 @@ print(f"{len(rows)}\t{dist}\t{samples}")
     else
         log_warn "机械排错仍有阻断项；继续重建 QA/lint 报告，gate ⑩ 将硬拦截（详见 output/proofread_report.md）"
     fi
+
+    # 3.55 Round 176: 成书表层确定性修复。只处理可证明的标题契约、
+    # 错锚脚注、重复 marker、内联注转脚注和专名分隔符变体；不改写正文。
+    # 即使仍有不可修复阻断项也要先应用已证明的修复，随后由 gate ⑲ 拦截残余。
+    if [[ "$DRY_RUN" != "true" ]]; then
+        log_info "运行成书表层修复 (book-surface-repair --apply)..."
+        if run_cmd "$PYTHON" -m src.translator_agent book-surface-repair --apply; then
+            log_ok "成书表层修复通过（详见 output/book_surface_audit.md）"
+        else
+            log_warn "成书表层仍有不可自动修复项；gate ⑲ 将硬拦截"
+        fi
+    fi
     if [[ "$DRY_RUN" != "true" ]]; then
         if run_cmd "$PYTHON" -m src.translator_agent book-link-audit \
-            --update-merged --merged-path "$merged_file" --stage proofread; then
-            log_info "manifest merged 哈希已记录 proofread 后版本"
+            --update-merged --merged-path "$merged_file" --stage book-surface-repair; then
+            log_info "manifest merged 哈希已记录 proofread + 表层修复后版本"
         else
-            log_err "manifest merged 哈希更新失败（proofread 后）"
+            log_err "manifest merged 哈希更新失败（表层修复后）"
+            exit 1
+        fi
+    fi
+
+    # proofread + book-surface-repair 会改写成稿字节。reference-notes 的覆盖
+    # 报告必须重新绑定最终哈希；否则 gate ⑱ 会（正确地）拒绝过期证据。
+    # 这里只读复核，不重新落注。
+    if [[ "$DRY_RUN" != "true" ]]; then
+        log_info "复核表层收口后的考据注覆盖 (reference-notes --verify)..."
+        if ! run_cmd "$PYTHON" -m src.translator_agent reference-notes --verify; then
+            log_err "表层收口后考据注复核失败（报告未绑定最终成稿）"
             exit 1
         fi
     fi

@@ -569,7 +569,15 @@ class OpenAICompatibleAdapter(LLMAdapter):
             return "openai"
         # 其它按 host 分组
         from urllib.parse import urlparse
-        return urlparse(api_base).hostname or ""
+        parsed = urlparse(api_base)
+        hostname = parsed.hostname or ""
+        try:
+            port = parsed.port
+        except ValueError:
+            port = None
+        # 同一主机上的不同本地/代理服务必须使用独立限流桶。  Only include
+        # the port, never userinfo, so credentials cannot leak into logs.
+        return f"{hostname}:{port}" if hostname and port else hostname
 
     def generate(self, prompt: str, model_name: str, max_tokens: int = 2048, temperature: float = 0.3, **kwargs) -> str:
         effort = kwargs.pop("effort", None)

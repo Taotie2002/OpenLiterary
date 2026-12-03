@@ -963,6 +963,57 @@ def compute_cjk_ratio(text: str) -> float:
     return ratio
 
 
+_GLOSSARY_TOKEN_RE = re.compile(r"^[A-Za-z][A-Za-z'’\\-]*$")
+
+
+def is_non_cjk_glossary_list(text: str, *, min_lines: int = 4) -> bool:
+    """Compact ``word  Language.`` lexical lists are inherently non-CJK."""
+    if not text or compute_cjk_ratio(text) > 0.02:
+        return False
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) < max(4, int(min_lines)):
+        return False
+    matched = 0
+    for line in lines:
+        words = line.rstrip("。.!?;；").split()
+        if not 2 <= len(words) <= 5:
+            continue
+        if not all(_GLOSSARY_TOKEN_RE.match(word) for word in words):
+            continue
+        if not words[-1][:1].isupper():
+            continue
+        matched += 1
+    return matched / len(lines) >= 0.8
+
+
+def low_cjk_glossary_translation_ok(
+    source_text: str,
+    raw_text: str,
+    threshold: float,
+) -> bool:
+    """Narrow exemption: glossary source plus real CJK label mass."""
+    if not raw_text or threshold <= 0:
+        return False
+    if not is_non_cjk_glossary_list(source_text):
+        return False
+    lines = [line.strip() for line in source_text.splitlines() if line.strip()]
+    raw_cjk = compute_cjk_ratio(raw_text)
+    if raw_cjk < float(threshold) * 0.4:
+        return False
+    stripped = re.sub(r"\\s+", "", raw_text)
+    cjk_chars = raw_cjk * len(stripped)
+    return cjk_chars >= max(8, len(lines) * 2)
+
+
+def raw_cjk_gate_passes(source_text: str, raw_text: str, threshold: float) -> bool:
+    """Raw-translation CJK gate with the lexical-glossary exemption."""
+    if threshold <= 0:
+        return True
+    if compute_cjk_ratio(raw_text or "") >= threshold:
+        return True
+    return low_cjk_glossary_translation_ok(source_text, raw_text, threshold)
+
+
 # ───── Round 105: 实体变体普通词护栏 (镜像 src/utils/entity_stopwords.py) ─────
 # 单文件部署时虚拟 src.utils.entity_stopwords 包找不到, 这里内联定义供 shim 填入.
 # 散装 src/utils/entity_stopwords.py 仍是事实源; 修改时两处需同步.
@@ -1132,7 +1183,7 @@ for _sub in ("src.utils", "src.config", "src.agents", "src.core", "src.consisten
              "src.query_gold_set",
              "src.setup_payoff_audit",
              "src.style_profiler", "src.recalibrate", "src.proofread",
-             "src.book_repair", "src.reference_notes"):
+             "src.book_repair", "src.reference_notes", "src.book_surface"):
     _ensure_real_or_fake(_sub)
 # Round 103 P2: src.judges.* shim 不覆盖真实模块, 仅补 attr.
 # R104 P1 修复: 旧条件 `_existing.__path__` 仅对父 package 有效, 子模块
@@ -1204,6 +1255,9 @@ _SRC_SUBMODULES = {
         "_normalize_category", "_CATEGORY_SYNONYMS", "case_insensitive_find",
         "_cjk_ratio_cache", "_CJK_RATIO_CACHE_MAX",
         "reset_cjk_ratio_cache",
+        # Round 175: source-aware CJK gate for non-CJK lexical glossaries
+        "_GLOSSARY_TOKEN_RE", "is_non_cjk_glossary_list",
+        "low_cjk_glossary_translation_ok", "raw_cjk_gate_passes",
         # Round 114: 词边界实体在场判定（ch30 chunk000 "Bert"⊂"Bertillon" 根因）
         "entity_source_name_in_text",
         # Round 133b: span 版原语 + 共享边界正则（别名吞并抑制）
@@ -1487,6 +1541,17 @@ _SRC_SUBMODULES = {
         "materialize_reference_notes_outputs",
         "verify_reference_note_evidence",
     ],
+    "src.book_surface": [
+        "TITLE_CONTRACT_SCHEMA_VERSION", "BOOK_SURFACE_SCHEMA_VERSION",
+        "TITLE_CONTRACT_NAME", "SOURCE_GLOSSARY_NAME",
+        "SOURCE_GLOSSARY_SCHEMA_VERSION", "SURFACE_REPORT_JSON",
+        "SURFACE_REPORT_MD", "extract_title_parts", "load_title_contract",
+        "heading_from_contract", "build_title_contract",
+        "write_title_contract", "rebuild_title_contract",
+        "title_contract_is_current", "build_source_glossary",
+        "load_source_glossary", "audit_book_surface",
+        "repair_book_surface", "verify_book_surface_report",
+    ],
     "src.test_golden_set": ["GoldenSetEvaluator", "_levenshtein_distance", "run_golden_test",
                             "GOLDEN_AB_MATRIX", "_extract_confidence_source",
                             "summarize_golden_results", "recommend_golden_combo", "run_golden_ab",
@@ -1702,6 +1767,7 @@ def build_section_13() -> str:
                 "setup_payoff_audit.py",
                 "style_profiler.py", "query_gold_set.py", "recalibrate.py",
                 "proofread.py", "book_repair.py", "reference_notes.py",
+                "book_surface.py",
                 "judges/pairwise.py", "decision_target_authority_repair.py"):
         body = load_module(rel).strip("\n")
         if not body:

@@ -550,21 +550,36 @@ def _vet_name_drift_candidates(candidates: dict, cfg: dict, cache_path: Path) ->
         '{"results":[{"from":"<候选>","to":"<规范>","is_name_drift":true}]}\n\n'
         + "\n".join(lines)
     )
+    role = ""
+    model_name = ""
+    params: dict = {}
     try:
-        from src.utils.llm_adapter import (
-            get_llm_client, get_role_model_name, get_task_extra_body,
-        )
+        from src.utils.llm_adapter import get_llm_client, get_role_model_name
+        from src.usage_ledger import usage_scope
         from src.config import config as _cfg
         role = _cfg.get_task_role("name_vetting")
+        model_key, params = _cfg.resolve_task_model("name_vetting")
         client = get_llm_client(role)
-        model_name = get_role_model_name(role)
-        extra = get_task_extra_body("name_vetting")
-        raw = client.generate(
-            prompt=prompt, model_name=model_name, max_tokens=4000,
-            temperature=0.0, **extra,
-        )
+        model_name = get_role_model_name(role) or model_key
+        # Must route through resolve_task_model: this task is a deterministic
+        # JSON classifier and config sets effort=none.  Passing only extra_body
+        # used to omit effort, so token.ai-hf.cn enabled thinking by default,
+        # consumed the whole 4000-token budget as reasoning, and returned no
+        # JSON.  Keep all task-level params (temperature/max_tokens/effort/
+        # extra_body) on one path so future routing changes cannot regress it.
+        with usage_scope(
+            stage="NAME_VETTING", task_type="name_vetting", role=role,
+        ):
+            raw = client.generate(prompt=prompt, model_name=model_name, **params)
     except Exception as e:
-        print(f"  ⚠️ [NameUnify] 漂移候选裁决失败（保守跳过）: {e}", file=sys.stderr)
+        _effort = params.get("effort", "<unset>")
+        _max_tokens = params.get("max_tokens", "<unset>")
+        print(
+            "  ⚠️ [NameUnify] 漂移候选裁决失败（保守跳过）: "
+            f"{e} [role={role or '?'} model={model_name or '?'} "
+            f"effort={_effort} max_tokens={_max_tokens}]",
+            file=sys.stderr,
+        )
         return approved
 
     try:

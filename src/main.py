@@ -277,6 +277,11 @@ def _command_needs_lock(command: str, args: object) -> bool:
         return True
     if command == "setup-payoff-audit" and getattr(args, "apply", False):
         return True
+    if command in {"title-contract", "book-surface-repair"} and (
+            getattr(args, "apply", False) or getattr(args, "translate", False)):
+        return True
+    if command == "source-glossary" and getattr(args, "apply", False):
+        return True
     if command == "book-repair" and getattr(args, "apply", False):
         return True
     if command in {"pending-reconcile", "name-only-fastpath",
@@ -365,8 +370,8 @@ def main():
     import argparse
     parser = argparse.ArgumentParser(description="SagaTrans — AI 文学语义编译系统")
     parser.add_argument("command", nargs="?", default="pipeline",
-                        choices=["pipeline", "init", "golden", "golden-gate", "memory", "debug", "split", "consistency", "consolidate", "finalize", "lint", "gate", "style-profile", "story-graph", "story-graph-query", "setup-payoff-audit", "drift-audit", "notes-normalize", "reference-notes", "proofread", "book-repair", "book-link-audit", "pending-reconcile", "name-only-fastpath", "completed-name-repair", "confirmed-term-drift-repair", "name-authority-audit", "name-authority-align", "decision-authority-align", "decision-target-authority-repair", "locked-target-authority-repair", "term-form-audit", "locked-target-authority-audit", "term-form-contract", "query-gold-set", "reference-repair", "requeue", "rescue", "qa-report", "recalibrate-critic", "usage-report", "usage-reconcile"],
-                        help="执行命令: pipeline (默认), init, golden, golden-gate, memory, debug, split, consistency, consolidate, finalize, lint, gate, style-profile, story-graph, story-graph-query, setup-payoff-audit, drift-audit, notes-normalize, reference-notes, proofread, book-repair, book-link-audit, pending-reconcile, name-only-fastpath, completed-name-repair, confirmed-term-drift-repair, name-authority-audit, name-authority-align, decision-authority-align, decision-target-authority-repair, locked-target-authority-repair, term-form-audit, locked-target-authority-audit, term-form-contract, query-gold-set, reference-repair, requeue, rescue, qa-report, recalibrate-critic, usage-report, usage-reconcile")
+                        choices=["pipeline", "init", "golden", "golden-gate", "memory", "debug", "split", "consistency", "consolidate", "finalize", "lint", "gate", "style-profile", "story-graph", "story-graph-query", "setup-payoff-audit", "drift-audit", "notes-normalize", "reference-notes", "proofread", "book-repair", "book-link-audit", "title-contract", "source-glossary", "book-surface-audit", "book-surface-repair", "pending-reconcile", "name-only-fastpath", "completed-name-repair", "confirmed-term-drift-repair", "name-authority-audit", "name-authority-align", "decision-authority-align", "decision-target-authority-repair", "locked-target-authority-repair", "term-form-audit", "locked-target-authority-audit", "term-form-contract", "query-gold-set", "reference-repair", "requeue", "rescue", "qa-report", "recalibrate-critic", "usage-report", "usage-reconcile"],
+                        help="执行命令: pipeline (默认), init, golden, golden-gate, memory, debug, split, consistency, consolidate, finalize, lint, gate, style-profile, story-graph, story-graph-query, setup-payoff-audit, drift-audit, notes-normalize, reference-notes, proofread, book-repair, book-link-audit, title-contract, source-glossary, book-surface-audit, book-surface-repair, pending-reconcile, name-only-fastpath, completed-name-repair, confirmed-term-drift-repair, name-authority-audit, name-authority-align, decision-authority-align, decision-target-authority-repair, locked-target-authority-repair, term-form-audit, locked-target-authority-audit, term-form-contract, query-gold-set, reference-repair, requeue, rescue, qa-report, recalibrate-critic, usage-report, usage-reconcile")
     parser.add_argument("--chapter", default="ch01", help="章节 ID (默认: ch01)")
     parser.add_argument("--chapters", default=None,
                         help="style-profile 命令：抽样章节，逗号分隔（默认均匀抽 5 章）")
@@ -505,6 +510,8 @@ def main():
                         help="usage-report/usage-reconcile：把结构化报告另存为 JSON")
     parser.add_argument("--require-critic", action="store_true",
                         help="usage-reconcile：要求每个可读 critic 报告都有账本证据；覆盖率不足判红")
+    parser.add_argument("--translate", action="store_true",
+                        help="title-contract：对缺失的正文章节标题调用标题翻译任务")
 
     args = parser.parse_args()
 
@@ -1760,6 +1767,79 @@ def main():
                 except TaskLoggingError:
                     pass
             sys.exit(0 if _gate_res.get("ok") else 1)
+        elif args.command == "title-contract":
+            from src.book_surface import rebuild_title_contract
+            _tc_root = Path(__file__).resolve().parent.parent
+            _tc_res = rebuild_title_contract(
+                _tc_root, translate=bool(args.translate), apply=bool(args.apply))
+            _tc_contract = _tc_res.get("contract") or {}
+            print(f"🏷️ title-contract: chapters={_tc_res.get('chapters', 0)} "
+                  f"written={_tc_res.get('written')} "
+                  f"body_without_zh={len(_tc_res.get('body_without_zh') or [])} "
+                  f"body_english={len(_tc_res.get('body_english_heading') or [])}")
+            print(f"   path: {_tc_res.get('path')}")
+            if _tc_res.get("body_without_zh"):
+                print("   ⚠️ 缺中文标题: "
+                      + ", ".join((_tc_res.get("body_without_zh") or [])[:12]),
+                      file=sys.stderr)
+            sys.exit(0 if not (_tc_res.get("body_without_zh")
+                               or _tc_res.get("body_english_heading")) else 1)
+        elif args.command == "source-glossary":
+            from src.book_surface import build_source_glossary
+            _sg_root = Path(__file__).resolve().parent.parent
+            _sg_res = build_source_glossary(
+                _sg_root,
+                source_path=Path(args.input).expanduser() if args.input else None,
+                apply=bool(args.apply),
+            )
+            print(f"📚 source-glossary: status={_sg_res.get('status')} "
+                  f"entries={_sg_res.get('entries', 0)} "
+                  f"written={_sg_res.get('written')}")
+            if _sg_res.get("terms"):
+                print("   terms: " + ", ".join(_sg_res.get("terms") or []))
+            print(f"   path: {_sg_res.get('path')}")
+            sys.exit(0)
+        elif args.command == "book-surface-audit":
+            from src.book_surface import audit_book_surface
+            _bs_root = Path(__file__).resolve().parent.parent
+            _bs_res = audit_book_surface(
+                _bs_root,
+                merged_path=Path(args.merged_path) if args.merged_path else None,
+                json_out=Path(args.json_out).expanduser() if args.json_out else None,
+            )
+            _bs_blocking = [f for f in (_bs_res.get("findings") or [])
+                            if f.get("severity") == "blocking"]
+            print(f"🔎 book-surface-audit: status={_bs_res.get('status')} "
+                  f"blocking={len(_bs_blocking)} "
+                  f"warnings={len(_bs_res.get('warnings') or [])}")
+            for _bs_item in _bs_blocking[:12]:
+                print(f"   ❌ {_bs_item.get('kind')}: "
+                      f"{(_bs_item.get('chapter_id') or _bs_item.get('note_id') or _bs_item.get('heading') or '')}",
+                      file=sys.stderr)
+            print(f"   report: {_bs_res.get('json_path')} / {_bs_res.get('md_path')}")
+            sys.exit(0 if _bs_res.get("status") == "verified" else 1)
+        elif args.command == "book-surface-repair":
+            from src.book_surface import repair_book_surface
+            _bsr_root = Path(__file__).resolve().parent.parent
+            _bsr_res = repair_book_surface(
+                _bsr_root,
+                merged_path=Path(args.merged_path) if args.merged_path else None,
+                apply=bool(args.apply),
+                json_out=Path(args.json_out).expanduser() if args.json_out else None,
+            )
+            _bsr_blocking = [f for f in (_bsr_res.get("findings") or [])
+                             if f.get("severity") == "blocking"]
+            print(f"🧷 book-surface-repair: status={_bsr_res.get('status')} "
+                  f"changed={_bsr_res.get('changed')} ops={_bsr_res.get('repair_ops', 0)} "
+                  f"blocking={len(_bsr_blocking)}")
+            if _bsr_res.get("backup_path"):
+                print(f"   backup: {_bsr_res.get('backup_path')}")
+            for _bsr_item in _bsr_blocking[:12]:
+                print(f"   ❌ {_bsr_item.get('kind')}: "
+                      f"{(_bsr_item.get('chapter_id') or _bsr_item.get('note_id') or _bsr_item.get('heading') or '')}",
+                      file=sys.stderr)
+            print(f"   report: {_bsr_res.get('json_path')} / {_bsr_res.get('md_path')}")
+            sys.exit(0 if _bsr_res.get("status") == "verified" else 1)
         elif args.command == "finalize":
             from src.book_lint import finalize_outputs
             finalize_outputs(apply=args.apply)

@@ -491,6 +491,42 @@ def _proper_core_forms(
     return list(best[0][2])
 
 
+_BARE_POSSESSIVE_RE = re.compile(r"^(?P<name>.+?)(?:'s|’s)$", re.IGNORECASE)
+
+
+def _bare_possessive_proper_core(
+    source_key: str,
+    translation: str,
+    final_text: str,
+    context: Dict[str, Any],
+) -> List[str]:
+    """Return present registry cores for a standalone English possessive.
+
+    ``Ahab’s`` is not a stable term whose Chinese surface must always contain
+    the possessive particle ``的``.  It is grammatical shorthand whose Chinese
+    form depends on the following noun (``亚哈船长的那条船``, ``亚哈的腿``).
+    Treating the recorded ``亚哈的`` as a hard entity target creates a
+    permanent pending row even when the canonical name is correct.
+
+    Keep the exemption narrow: the source must be *only* a possessive proper
+    name, the target must itself be a possessive phrase, and every registered
+    proper core must occur in the final prose.  Phrases with a lexical head
+    (``Ahab’s leg``) still require their full recorded target.
+    """
+    match = _BARE_POSSESSIVE_RE.fullmatch(str(source_key or "").strip())
+    if not match:
+        return []
+    base = match.group("name").strip()
+    if classify_entity_source_name(base) != "proper":
+        return []
+    if not _target_core(translation).endswith("的"):
+        return []
+    forms = _proper_core_forms(context, base)
+    if not forms or not all(_contains_name(final_text, form) for form in forms):
+        return []
+    return forms
+
+
 def _has_hard_term_authority(
     context: Dict[str, Any],
     source_key: str,
@@ -1057,6 +1093,17 @@ def classify_pending_row(
                 status="satisfied",
                 reason="contextual_reference_proper_core_present",
                 matched_term_form="|".join(core_forms),
+            )
+            return base
+
+    if not int(decision.get("locked") or 0):
+        possessive_forms = _bare_possessive_proper_core(
+            source_key, translation, final_prose, context)
+        if possessive_forms:
+            base.update(
+                status="satisfied",
+                reason="possessive_proper_core_present",
+                matched_term_form="|".join(possessive_forms),
             )
             return base
 

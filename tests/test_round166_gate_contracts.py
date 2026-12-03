@@ -177,12 +177,13 @@ class TestGateUsageScope:
 
 
 class TestReadmeGateContract:
-    def test_readme_reports_eighteen_gates(self):
+    def test_readme_reports_nineteen_gates(self):
         text = (ROOT / "README.md").read_text(encoding="utf-8")
         assert "十四项" not in text
-        assert "十八项" in text
-        assert "gate（①–⑱ fail-closed）" in text
+        assert "十九项" in text
+        assert "gate（①–⑲ fail-closed）" in text
         assert "⑮" in text and "⑯" in text and "⑰" in text and "⑱" in text
+        assert "⑲" in text
 
     def test_readme_documents_source_hash_and_init_reset(self):
         text = (ROOT / "README.md").read_text(encoding="utf-8")
